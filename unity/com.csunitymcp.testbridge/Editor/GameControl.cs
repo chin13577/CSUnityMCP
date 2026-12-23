@@ -1,0 +1,763 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+using UnityEngine.EventSystems;
+using UnityEngine.SceneManagement;
+using UnityEngine.UI;
+
+namespace CSUnityMCP
+{
+    /// Starts and stops Play Mode, takes pictures of the Game view and uses the
+    /// game's UI on request from csunitymcp. A game the user started is only
+    /// looked at, never stopped or touched.
+    [InitializeOnLoad]
+    static class GameControl
+    {
+        [Serializable] class Ask
+        {
+            public string id, op, scene, target, text;
+            public bool at;
+            public float x, y, seconds;
+            public long timeMs;
+        }
+
+        [Serializable] class Element
+        {
+            public string path, kind, label, problem;
+        }
+
+        [Serializable] class Answer
+        {
+            public string id, status, message, scene;
+            public bool playing, paused, ours, launched;
+            public int width, height, lastLog;
+            public float gameSeconds;
+            public List<Element> elements = new List<Element>();
+            public string how, text;
+            public List<string> notes = new List<string>(), references = new List<string>();
+        }
+
+        // Kept in SessionState because statics are lost on a domain reload.
+        const string AskKey = "CSUnityMCP.Ask";
+        const string StepKey = "CSUnityMCP.AskStep";
+        const string SinceKey = "CSUnityMCP.AskSince";
+        const string OursKey = "CSUnityMCP.OurGame";
+        const string StartSceneKey = "CSUnityMCP.StartSceneBefore";
+        const string BackgroundKey = "CSUnityMCP.BackgroundBefore";
+        const string ServedKey = "CSUnityMCP.Served";
+        const string LooksKey = "CSUnityMCP.Looks";
+        const string OwnersKey = "CSUnityMCP.Owners";
+        const string AdoptedKey = "CSUnityMCP.Adopted";
+        const string ShotKey = "CSUnityMCP.Shot";
+
+        static double nextTick;
+        static double nextLook;
+
+        static GameControl()
+        {
+            if (Application.isBatchMode)
+                return;
+            EditorApplication.update += Tick;
+            EditorApplication.playModeStateChanged += Changed;
+        }
+
+        internal static bool Working => Step != "";
+        static bool Ours => SessionState.GetBool(OursKey, false);
+        static bool Playing => EditorApplication.isPlayingOrWillChangePlaymode;
+        static bool Busy => EditorApplication.isCompiling || EditorApplication.isUpdating;
+        static Ask Current => JsonUtility.FromJson<Ask>(SessionState.GetString(AskKey, "{}"));
+        static double Waited => EditorApplication.timeSinceStartup - SessionState.GetFloat(SinceKey, 0);
+
+        static string Step
+        {
+            get => SessionState.GetString(StepKey, "");
+            set
+            {
+                SessionState.SetString(StepKey, value);
+                SessionState.SetFloat(SinceKey, (float)EditorApplication.timeSinceStartup);
+            }
+        }
+
+        static void Changed(PlayModeStateChange change)
+        {
+            if (!Ours)
+                return;
+            if (change == PlayModeStateChange.EnteredPlayMode)
+            {
+                // Without this the game stands still while Unity is in the background.
+                SessionState.SetBool(BackgroundKey, Application.runInBackground);
+                Application.runInBackground = true;
+            }
+            else if (change == PlayModeStateChange.ExitingPlayMode)
+            {
+                Application.runInBackground = SessionState.GetBool(BackgroundKey, true);
+            }
+            else if (change == PlayModeStateChange.EnteredEditMode)
+            {
+                SessionState.SetBool(OursKey, false);
+                RestoreStartScene();
+            }
+        }
+
+        static void RestoreStartScene()
+        {
+            var before = SessionState.GetString(StartSceneKey, "-");
+            if (before == "-")
+                return;
+            EditorSceneManager.playModeStartScene = before == "" ? null : AssetDatabase.LoadAssetAtPath<SceneAsset>(before);
+            SessionState.EraseString(StartSceneKey);
+        }
+
+        static void Tick()
+        {
+            if (EditorApplication.timeSinceStartup < nextTick)
+                return;
+            nextTick = EditorApplication.timeSinceStartup + 0.1;
+            try
+            {
+                CloseWhenAbandoned();
+                if (Step != "")
+                    Continue();
+                else if (!Busy)
+                    Begin();
+            }
+            catch (IOException)
+            {
+                // The other side is using the file; the next tick tries again.
+            }
+            catch (Exception e)
+            {
+                if (Step != "" || Current.id != null)
+                    Reply("refused", "Unity reported a problem: " + e.Message);
+            }
+        }
+
+        static void Begin()
+        {
+            var incoming = Path.Combine(TestBridge.Folder, "ask.json");
+            if (!File.Exists(incoming))
+                return;
+            var taken = Path.Combine(TestBridge.Folder, "ask.taken");
+            File.Delete(taken);
+            // Moving fails when csunitymcp has withdrawn the request meanwhile.
+            File.Move(incoming, taken);
+            var json = File.ReadAllText(taken);
+            File.Delete(taken);
+            SessionState.SetString(AskKey, json);
+            var ask = Current;
+            if (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - ask.timeMs > 30000)
+            {
+                Reply("refused", "The request was too old.");
+                return;
+            }
+            SessionState.SetBool(ServedKey, true);
+            // Everyone who asks keeps this editor open; the id starts with their process id.
+            var owners = SessionState.GetString(OwnersKey, "");
+            var owner = ask.id.Split('-')[0];
+            if (Array.IndexOf(owners.Split(','), owner) < 0)
+                SessionState.SetString(OwnersKey, owners + "," + owner);
+            switch (ask.op)
+            {
+                case "status": Reply("done", ""); break;
+                case "play": StartPlay(); break;
+                case "stop": StopPlay(); break;
+                case "resume":
+                    if (NotOurs())
+                        return;
+                    EditorApplication.isPaused = false;
+                    Reply("done", "");
+                    break;
+                case "shot":
+                    DeleteShot();
+                    ScreenCapture.CaptureScreenshot(ShotFile);
+                    Step = "shot";
+                    break;
+                case "quit": Quit(); break;
+                case "ui":
+                    if (NotOurs())
+                        return;
+                    if (EditorApplication.isPaused)
+                        Reply("refused", "The game is paused, so its UI does not react.");
+                    else if (EventSystem.current == null)
+                        Reply("refused", "This scene has no active EventSystem, so its UI does not react to clicks.");
+                    else
+                        Reply("done", "", Elements());
+                    break;
+                case "click": case "type": case "reveal":
+                    if (NotOurs())
+                        return;
+                    var problem = Use(ask);
+                    Reply(problem == null ? "done" : "refused", problem ?? "");
+                    break;
+                case "restore":
+                    var refusal = CodeRunner.Obstacle(false, " Nothing was changed.") ?? FileRestorer.Restore(ask.target);
+                    Reply(refusal == null ? "done" : "refused", refusal ?? "");
+                    break;
+                case "code prepare":
+                    var obstacle = CodeRunner.Obstacle(Ours);
+                    if (obstacle != null)
+                        Reply("refused", obstacle);
+                    else
+                    {
+                        Step = "code prepare";
+                        // The code should see scripts as they are on disk now.
+                        if (!Playing)
+                            AssetDatabase.Refresh();
+                    }
+                    break;
+                case "code run":
+                    obstacle = CodeRunner.Obstacle(Ours);
+                    if (obstacle != null)
+                    {
+                        Reply("refused", obstacle);
+                        break;
+                    }
+                    // Named first, so that an answer goes out whatever the code does.
+                    Step = "code run";
+                    var outcome = CodeRunner.Run(ask.target, ask.seconds);
+                    Reply("done", "", null, 0, 0, a =>
+                    {
+                        a.how = outcome.how;
+                        a.text = outcome.text;
+                        a.notes = outcome.notes;
+                    });
+                    break;
+                default: Reply("refused", $"This version of the package does not know \"{ask.op}\"."); break;
+            }
+        }
+
+        static void Continue()
+        {
+            switch (Step)
+            {
+                case "refresh":
+                    if (Busy)
+                        return;
+                    if (EditorUtility.scriptCompilationFailed)
+                        Reply("refused", "The project does not compile, so the game was not started. compile_check or console_log shows the errors.");
+                    else if (!CannotPlay())
+                        Enter();
+                    break;
+                case "code prepare":
+                    if (Busy)
+                        return;
+                    if (EditorUtility.scriptCompilationFailed)
+                        Reply("refused", "The project does not compile, so the code was not run. compile_check or console_log shows the errors.");
+                    else
+                        Reply("done", "", null, 0, 0, a => a.references = CodeRunner.References());
+                    break;
+                case "code run":
+                    // Only seen when scripts were reloaded while the code ran.
+                    Reply("refused", "Unity reloaded its scripts before the code had answered. Check what it did before running it again.");
+                    break;
+                case "enter":
+                    if (EditorApplication.isPlaying && (EditorApplication.isPaused || Time.frameCount > 5 && Waited > 1))
+                        Reply("done", "");
+                    else if (!Playing && Waited > 5)
+                    {
+                        SessionState.SetBool(OursKey, false);
+                        RestoreStartScene();
+                        Reply("refused", "Unity did not stay in Play Mode. console_log may show why.");
+                    }
+                    break;
+                case "leave":
+                    if (!Playing && !Busy && Waited > 1)
+                        Reply("done", "");
+                    break;
+                case "shot": case "shot again":
+                    if (FinishShot())
+                        return;
+                    if (!EditorApplication.isPlaying)
+                    {
+                        EditorApplication.QueuePlayerLoopUpdate();
+                        UnityEditorInternal.InternalEditorUtility.RepaintAllViews();
+                    }
+                    if (Step == "shot" && Waited > 3)
+                    {
+                        // The Game view is probably closed or behind another tab.
+                        EditorApplication.ExecuteMenuItem("Window/General/Game");
+                        ScreenCapture.CaptureScreenshot(ShotFile);
+                        Step = "shot again";
+                    }
+                    else if (Step == "shot again" && Waited > 8)
+                        Reply("refused", EditorApplication.isPaused
+                            ? "The game is paused, and Unity does not draw a new picture then."
+                            : "Unity did not deliver a picture of the Game view.");
+                    break;
+            }
+        }
+
+        // ---- Play Mode
+
+        static bool NotOurs()
+        {
+            if (!EditorApplication.isPlaying)
+                Reply("refused", "The game is not running. Start it with play_mode first.");
+            else if (!Ours)
+                Reply("refused", "The user started this game, so it was left alone. Pictures and console messages are still available.");
+            else
+                return false;
+            return true;
+        }
+
+        static bool CannotPlay()
+        {
+            var unsaved = TestBridge.Unsaved();
+            if (Playing)
+                Reply("refused", Ours ? "The game is already running." : "The user is already running the game. It was left alone.");
+            else if (TestBridge.Testing)
+                Reply("refused", "Unity is running tests for csunitymcp.");
+            else if (unsaved.Length > 0)
+                Reply("refused", "Unity has unsaved work in " + string.Join(", ", unsaved) + ". The game was not started and nothing was saved or discarded.");
+            else
+                return false;
+            return true;
+        }
+
+        static void StartPlay()
+        {
+            var scene = Current.scene;
+            if (CannotPlay())
+                return;
+            if (!string.IsNullOrEmpty(scene) && AssetDatabase.LoadAssetAtPath<SceneAsset>(scene) == null)
+            {
+                Reply("refused", $"Unity has no scene {scene}.");
+                return;
+            }
+            Step = "refresh";
+            // Pick up files edited outside Unity; otherwise the old game is played.
+            AssetDatabase.Refresh();
+        }
+
+        static void Enter()
+        {
+            var scene = Current.scene;
+            if (!string.IsNullOrEmpty(scene))
+            {
+                // Plays that scene without closing the ones that are open.
+                var before = EditorSceneManager.playModeStartScene;
+                SessionState.SetString(StartSceneKey, before == null ? "" : AssetDatabase.GetAssetPath(before));
+                EditorSceneManager.playModeStartScene = AssetDatabase.LoadAssetAtPath<SceneAsset>(scene);
+            }
+            SessionState.SetBool(OursKey, true);
+            Step = "enter";
+            EditorApplication.EnterPlaymode();
+        }
+
+        static void StopPlay()
+        {
+            if (!Playing)
+                Reply("done", "The game was not running.");
+            else if (!Ours)
+                Reply("refused", "The user started this game, so it was not stopped.");
+            else
+            {
+                Step = "leave";
+                EditorApplication.ExitPlaymode();
+            }
+        }
+
+        // ---- An editor that csunitymcp opened by itself
+
+        static int Launcher()
+        {
+            var args = Environment.GetCommandLineArgs();
+            var i = Array.IndexOf(args, "-csunitymcpServer");
+            return i >= 0 && i + 1 < args.Length && int.TryParse(args[i + 1], out var pid) ? pid : 0;
+        }
+
+        /// The user has come to this window, so it is theirs from now on.
+        static bool Adopted => SessionState.GetBool(AdoptedKey, false);
+
+        static void CloseWhenAbandoned()
+        {
+            if (Launcher() == 0 || Adopted || EditorApplication.timeSinceStartup < nextLook)
+                return;
+            nextLook = EditorApplication.timeSinceStartup + 2;
+            // It was opened minimised, so an open window means that someone wants to use it.
+            // The window can show for a moment while Unity starts, so one look is not enough.
+            var looks = SessionState.GetBool(ServedKey, false) && WindowOpen() ? SessionState.GetInt(LooksKey, 0) + 1 : 0;
+            SessionState.SetInt(LooksKey, looks);
+            if (looks >= 2)
+            {
+                SessionState.SetBool(AdoptedKey, true);
+                return;
+            }
+            if (Alive(Launcher()))
+                return;
+            foreach (var owner in SessionState.GetString(OwnersKey, "").Split(','))
+                if (int.TryParse(owner, out var pid) && Alive(pid))
+                    return;
+            if (Playing && Ours)
+                EditorApplication.ExitPlaymode();
+            else if (!Playing && !Busy && TestBridge.Unsaved().Length == 0)
+                EditorApplication.Exit(0);
+        }
+
+        delegate bool WindowCallback(IntPtr window, IntPtr extra);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool EnumWindows(WindowCallback callback, IntPtr extra);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern uint GetWindowThreadProcessId(IntPtr window, out int process);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool IsWindowVisible(IntPtr window);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool IsIconic(IntPtr window);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern int GetWindowLongW(IntPtr window, int index);
+
+        /// Whether one of this editor's windows that can be minimised is not.
+        static bool WindowOpen()
+        {
+            const int style = -16, minimizeBox = 0x20000;
+            int own;
+            using (var process = System.Diagnostics.Process.GetCurrentProcess())
+                own = process.Id;
+            var open = false;
+            EnumWindows((window, _) =>
+            {
+                GetWindowThreadProcessId(window, out var owner);
+                open |= owner == own && IsWindowVisible(window) && !IsIconic(window) && (GetWindowLongW(window, style) & minimizeBox) != 0;
+                return !open;
+            }, IntPtr.Zero);
+            return open;
+        }
+
+        static bool Alive(int pid)
+        {
+            try
+            {
+                using (var process = System.Diagnostics.Process.GetProcessById(pid))
+                    return !process.HasExited;
+            }
+            catch (Exception e) when (e is ArgumentException || e is InvalidOperationException)
+            {
+                return false;
+            }
+        }
+
+        static void Quit()
+        {
+            var unsaved = TestBridge.Unsaved();
+            if (Launcher() == 0 || Adopted)
+                Reply("refused", "The user is using this Unity window, so it was left open.");
+            else if (Playing)
+                Reply("refused", "Stop the game first.");
+            else if (unsaved.Length > 0)
+                Reply("refused", "Unity has unsaved work in " + string.Join(", ", unsaved) + ", so it was left open.");
+            else
+            {
+                Reply("done", "");
+                EditorApplication.Exit(0);
+            }
+        }
+
+        // ---- Pictures
+
+        static string ShotFile => Path.Combine(TestBridge.Folder, "shot.png");
+
+        static void DeleteShot()
+        {
+            File.Delete(ShotFile);
+            File.Delete(Path.ChangeExtension(ShotFile, ".jpg"));
+        }
+
+        static bool FinishShot()
+        {
+            if (!File.Exists(ShotFile))
+                return false;
+            var full = new Texture2D(2, 2);
+            try
+            {
+                if (!full.LoadImage(File.ReadAllBytes(ShotFile)) || full.width < 16)
+                    return false; // still being written
+                const int Most = 1280;
+                var scale = Mathf.Min(1f, (float)Most / Mathf.Max(full.width, full.height));
+                int w = Mathf.RoundToInt(full.width * scale), h = Mathf.RoundToInt(full.height * scale);
+                var small = full;
+                if (scale < 1)
+                {
+                    var target = RenderTexture.GetTemporary(w, h, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB);
+                    var active = RenderTexture.active;
+                    full.filterMode = FilterMode.Trilinear;
+                    Graphics.Blit(full, target);
+                    RenderTexture.active = target;
+                    small = new Texture2D(w, h, TextureFormat.RGB24, false);
+                    small.ReadPixels(new Rect(0, 0, w, h), 0, 0);
+                    small.Apply();
+                    RenderTexture.active = active;
+                    RenderTexture.ReleaseTemporary(target);
+                }
+                File.WriteAllBytes(Path.ChangeExtension(ShotFile, ".jpg"), small.EncodeToJPG(90));
+                if (small != full)
+                    UnityEngine.Object.DestroyImmediate(small);
+                // Later clicks give positions in this picture.
+                SessionState.SetVector3(ShotKey, new Vector3(w, h, 0));
+                Reply("done", "", null, full.width, full.height);
+                return true;
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(full);
+            }
+        }
+
+        // ---- UI
+
+        static string PathOf(Transform t)
+        {
+            var path = t.name;
+            for (var p = t.parent; p != null; p = p.parent)
+                path = p.name + "/" + path;
+            return path;
+        }
+
+        static string LabelOf(GameObject g)
+        {
+            foreach (var t in g.GetComponentsInChildren<TMPro.TMP_Text>())
+                if (!string.IsNullOrWhiteSpace(t.text))
+                    return t.text.Trim();
+            foreach (var t in g.GetComponentsInChildren<Text>())
+                if (!string.IsNullOrWhiteSpace(t.text))
+                    return t.text.Trim();
+            return "";
+        }
+
+        static List<GameObject> Clickable()
+        {
+            var seen = new HashSet<GameObject>();
+            foreach (var m in UnityEngine.Object.FindObjectsByType<MonoBehaviour>(FindObjectsSortMode.None))
+                if (m is IPointerClickHandler && m.isActiveAndEnabled)
+                    seen.Add(m.gameObject);
+            var all = new List<GameObject>(seen);
+            all.Sort((a, b) => string.CompareOrdinal(PathOf(a.transform), PathOf(b.transform)));
+            return all;
+        }
+
+        /// Paths, with #2, #3 added where several objects share one.
+        static List<string> Names(List<GameObject> all)
+        {
+            var used = new Dictionary<string, int>();
+            var names = new List<string>();
+            foreach (var g in all)
+            {
+                var path = PathOf(g.transform);
+                used.TryGetValue(path, out var n);
+                used[path] = ++n;
+                names.Add(n == 1 ? path : path + "#" + n);
+            }
+            return names;
+        }
+
+        static List<Element> Elements()
+        {
+            var all = Clickable();
+            var names = Names(all);
+            var list = new List<Element>();
+            for (var i = 0; i < all.Count && list.Count < 300; i++)
+            {
+                var kind = "clickable";
+                foreach (var m in all[i].GetComponents<MonoBehaviour>())
+                    if (m is IPointerClickHandler)
+                    {
+                        kind = m.GetType().Name;
+                        break;
+                    }
+                list.Add(new Element
+                {
+                    path = names[i], kind = kind, label = LabelOf(all[i]), problem = Obstacle(all[i], out _) ?? "",
+                });
+            }
+            return list;
+        }
+
+        static GameObject Find(string target, out string problem)
+        {
+            var all = Clickable();
+            var names = Names(all);
+            var i = names.IndexOf(target);
+            problem = null;
+            if (i >= 0)
+                return all[i];
+            var hits = new List<int>();
+            for (i = 0; i < all.Count; i++)
+                if (("/" + PathOf(all[i].transform)).EndsWith("/" + target) || LabelOf(all[i]) == target)
+                    hits.Add(i);
+            if (hits.Count == 1)
+                return all[hits[0]];
+            problem = hits.Count == 0
+                ? $"Nothing clickable is called \"{target}\" right now. ui_action with action=list shows what there is."
+                : $"\"{target}\" fits several: " + string.Join(", ", hits.ConvertAll(h => names[h]).GetRange(0, Math.Min(hits.Count, 8)));
+            return null;
+        }
+
+        static Vector2 Center(GameObject g)
+        {
+            var canvas = g.GetComponentInParent<Canvas>();
+            if (g.transform is RectTransform r && canvas != null)
+            {
+                var root = canvas.rootCanvas;
+                var camera = root.renderMode == RenderMode.ScreenSpaceOverlay ? null : root.worldCamera != null ? root.worldCamera : Camera.main;
+                return RectTransformUtility.WorldToScreenPoint(camera, r.TransformPoint(r.rect.center));
+            }
+            return Camera.main == null ? new Vector2(-1, -1) : (Vector2)Camera.main.WorldToScreenPoint(g.transform.position);
+        }
+
+        static PointerEventData Point(Vector2 at)
+        {
+            var data = new PointerEventData(EventSystem.current)
+            {
+                position = at, pressPosition = at, button = PointerEventData.InputButton.Left, clickCount = 1, eligibleForClick = true,
+            };
+            var hits = new List<RaycastResult>();
+            EventSystem.current.RaycastAll(data, hits);
+            if (hits.Count > 0)
+                data.pointerCurrentRaycast = data.pointerPressRaycast = hits[0];
+            return data;
+        }
+
+        /// Why a player could not click this, or null.
+        static string Obstacle(GameObject g, out PointerEventData data)
+        {
+            data = null;
+            var selectable = g.GetComponent<Selectable>();
+            if (selectable != null && !selectable.IsInteractable())
+                return "switched off (not interactable)";
+            data = Point(Center(g));
+            var hit = data.pointerCurrentRaycast.gameObject;
+            if (hit == null)
+                return "not visible on screen";
+            var handler = ExecuteEvents.GetEventHandler<IPointerClickHandler>(hit);
+            return handler == g ? null : "covered by " + PathOf(hit.transform);
+        }
+
+        static string Use(Ask ask)
+        {
+            if (EditorApplication.isPaused)
+                return "The game is paused, so its UI does not react.";
+            if (EventSystem.current == null)
+                return "This scene has no active EventSystem, so its UI does not react to clicks.";
+            if (ask.op == "click" && ask.at)
+            {
+                var shot = SessionState.GetVector3(ShotKey, Vector3.zero);
+                if (shot.x < 1)
+                    return "Take a game_screenshot first; positions refer to the latest one.";
+                var there = new Vector2(ask.x / shot.x * Screen.width, (1 - ask.y / shot.y) * Screen.height);
+                var point = Point(there);
+                var hit = point.pointerCurrentRaycast.gameObject;
+                var handler = hit == null ? null : ExecuteEvents.GetEventHandler<IPointerClickHandler>(hit);
+                if (handler == null)
+                    return hit == null ? "There is nothing to click at that position." : $"{PathOf(hit.transform)} is at that position, and it does not react to clicks.";
+                Click(hit, point);
+                return null;
+            }
+            var g = Find(ask.target, out var problem);
+            if (g == null)
+                return problem;
+            if (ask.op == "reveal")
+                return Reveal(g);
+            problem = Obstacle(g, out var data);
+            if (problem != null)
+                return $"{PathOf(g.transform)} was not used: {problem}.";
+            if (ask.op == "click")
+            {
+                Click(data.pointerCurrentRaycast.gameObject, data);
+                return null;
+            }
+            var tmp = g.GetComponent<TMPro.TMP_InputField>();
+            if (tmp != null)
+            {
+                tmp.text = ask.text;
+                tmp.onEndEdit.Invoke(tmp.text);
+                return null;
+            }
+            var field = g.GetComponent<InputField>();
+            if (field == null)
+                return $"{PathOf(g.transform)} is not a text field.";
+            field.text = ask.text;
+            field.onEndEdit.Invoke(field.text);
+            return null;
+        }
+
+        static void Click(GameObject hit, PointerEventData data)
+        {
+            data.pointerEnter = hit;
+            data.rawPointerPress = hit;
+            ExecuteEvents.ExecuteHierarchy(hit, data, ExecuteEvents.pointerEnterHandler);
+            var pressed = ExecuteEvents.ExecuteHierarchy(hit, data, ExecuteEvents.pointerDownHandler);
+            var clicked = ExecuteEvents.GetEventHandler<IPointerClickHandler>(hit);
+            data.pointerPress = pressed != null ? pressed : clicked;
+            data.pointerClick = clicked;
+            if (pressed != null)
+                ExecuteEvents.Execute(pressed, data, ExecuteEvents.pointerUpHandler);
+            if (clicked != null)
+                ExecuteEvents.Execute(clicked, data, ExecuteEvents.pointerClickHandler);
+            if (hit != null)
+                ExecuteEvents.ExecuteHierarchy(hit, data, ExecuteEvents.pointerExitHandler);
+        }
+
+        static string Reveal(GameObject g)
+        {
+            var scroll = g.GetComponentInParent<ScrollRect>();
+            if (scroll == null || scroll.content == null)
+                return $"{PathOf(g.transform)} is not in a scrolling list.";
+            var view = scroll.viewport != null ? scroll.viewport : (RectTransform)scroll.transform;
+            var r = (RectTransform)g.transform;
+            Vector2 away = view.InverseTransformPoint(r.TransformPoint(r.rect.center));
+            away -= view.rect.center;
+            scroll.StopMovement();
+            var position = scroll.content.anchoredPosition;
+            scroll.content.anchoredPosition = position - new Vector2(scroll.horizontal ? away.x : 0, scroll.vertical ? away.y : 0);
+            // Setting these keeps the list within its ends.
+            if (scroll.vertical)
+                scroll.verticalNormalizedPosition = Mathf.Clamp01(scroll.verticalNormalizedPosition);
+            if (scroll.horizontal)
+                scroll.horizontalNormalizedPosition = Mathf.Clamp01(scroll.horizontalNormalizedPosition);
+            return null;
+        }
+
+        // ----
+
+        static void Reply(string status, string message, List<Element> elements = null, int width = 0, int height = 0, Action<Answer> more = null)
+        {
+            ConsoleRecorder.Save();
+            var scenes = new List<string>();
+            for (var i = 0; i < SceneManager.sceneCount; i++)
+            {
+                var s = SceneManager.GetSceneAt(i);
+                scenes.Add(string.IsNullOrEmpty(s.path) ? "untitled" : s.path);
+            }
+            var answer = new Answer
+            {
+                id = Current.id, status = status, message = message, scene = string.Join(", ", scenes),
+                playing = EditorApplication.isPlaying, paused = EditorApplication.isPaused, ours = Ours,
+                launched = Launcher() != 0 && !Adopted, lastLog = ConsoleRecorder.Last,
+                gameSeconds = EditorApplication.isPlaying ? Time.realtimeSinceStartup : 0,
+                width = width, height = height, elements = elements ?? new List<Element>(),
+            };
+            more?.Invoke(answer);
+            for (var attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    TestBridge.Write("answer.json", answer);
+                    break;
+                }
+                catch (IOException) when (attempt < 20)
+                {
+                    System.Threading.Thread.Sleep(25);
+                }
+            }
+            SessionState.EraseString(AskKey);
+            Step = "";
+        }
+    }
+}

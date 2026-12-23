@@ -1,0 +1,655 @@
+//! MCP server that reads, tests and edits a Unity project without needing the editor open.
+
+mod csharp;
+mod code;
+mod edit;
+mod game;
+mod index;
+mod jobs;
+mod query;
+mod scene;
+mod undo;
+mod unity;
+mod yaml;
+
+use index::Index;
+use jobs::{Jobs, TestPlan};
+use edit::{Change, History, Plan};
+use game::{Game, Wanted};
+use query::Page;
+use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
+use rmcp::handler::server::tool::{InputResponses, RequestState};
+use rmcp::model::{
+    CallToolResponse, CallToolResult, ContentBlock, ElicitRequest, ElicitRequestParams, ElicitationAction, ElicitationSchema, Implementation, InputRequest,
+    InputRequests, InputRequiredResult, ServerCapabilities, ServerConfig,
+};
+use rmcp::service::{ElicitationMode, RequestContext};
+use rmcp::{RoleServer, ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+type Reply = Result<String, String>;
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct OutlineArgs {
+    /// Prefab or scene: a path such as Assets/UI/Shop.prefab, a unique file name, or a GUID.
+    asset: String,
+    /// Show only this object and what is below it: Root/Panel/Button, a unique name, or &id.
+    under: Option<String>,
+    /// How many levels of children to show. Default 4.
+    depth: Option<usize>,
+    /// Objects per answer. Default 80.
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct ValuesArgs {
+    /// Prefab, scene, material, .asset or other Unity text asset: path, unique file name, or GUID.
+    asset: String,
+    /// Object in a prefab or scene: Root/Panel/Button, a unique name, or &id. Default: the single root.
+    object: Option<String>,
+    /// Only this component, by type or script name, such as Image or PlayerHealth.
+    component: Option<String>,
+    /// Only this field, such as m_Color.r or rewards[2].amount.
+    field: Option<String>,
+    /// List elements to show per list. Default 10.
+    max_items: Option<usize>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct FindArgs {
+    /// Part of the object's name; upper and lower case are the same.
+    name: Option<String>,
+    /// Component type or script class the object must have, such as Button or EnemySpawner.
+    component: Option<String>,
+    /// Search only below this folder.
+    folder: Option<String>,
+    /// Matches per answer. Default 40.
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+#[derive(Clone, Copy, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum Direction {
+    UsedBy,
+    Uses,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct LinksArgs {
+    /// Any asset, scripts included: path, unique file name, or GUID.
+    asset: String,
+    /// used_by (default): files that refer to it, and where. uses: assets it refers to.
+    direction: Option<Direction>,
+    /// Files per answer. Default 30.
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct BrokenArgs {
+    /// Check only below this folder. The whole project includes demo content of plugins.
+    folder: Option<String>,
+    /// script, object, asset, or unsure. Default: all certain ones.
+    kind: Option<String>,
+    /// Problems per answer. Default 40.
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct CompileArgs {
+    /// Only this assembly and what it depends on. Default: the whole project.
+    assembly: Option<String>,
+    /// List warnings too, not just their number.
+    warnings: Option<bool>,
+}
+
+#[derive(Clone, Copy, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum Mode {
+    Edit,
+    Play,
+    Both,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct TestArgs {
+    /// edit, play, or both.
+    mode: Mode,
+    /// Full test names, such as Game.Tests.InventoryTests.AddsItem. Default: all.
+    tests: Option<Vec<String>>,
+    /// Test assembly names. Default: all.
+    assemblies: Option<Vec<String>>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct JobArgs {
+    /// Job number. Default: the latest job.
+    job: Option<usize>,
+    /// Wait up to this many seconds for it to finish. Default 20, at most 50.
+    wait_seconds: Option<u64>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct CancelArgs {
+    /// Job number. Default: the latest job.
+    job: Option<usize>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct ChangeArg {
+    /// Object in a prefab or scene: Root/Panel/Button, a unique name, or &id. Default: the single root.
+    object: Option<String>,
+    /// Component type or script name. With several of a kind, Image#2 is the second. Default: the GameObject itself.
+    component: Option<String>,
+    /// One stored value, such as m_Color.r, speed or rewards[2].amount.
+    field: String,
+    /// Number, text, or true/false. For a reference: {"asset": "Assets/x.mat"} (add "part" for one sprite of a sheet),
+    /// {"object": "Root/Child", "component": "Button"} in the same file, or null to clear it.
+    value: serde_json::Value,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct PreviewArgs {
+    /// Prefab, scene, material or .asset file inside Assets: path, unique file name, or GUID.
+    asset: String,
+    changes: Vec<ChangeArg>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct ApplyArgs {
+    /// Number given by change_preview.
+    preview: usize,
+    /// Whether to stop and ask the user first; you decide. false: the user clearly asked for this change, or
+    /// told you to carry on without them (for example, they are away or asleep). true: you had to guess the object
+    /// or the value, or it goes beyond what they asked for, and they are around to answer.
+    ask_user: bool,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct UndoArgs {
+    /// Number given by change_apply or run_csharp. Default: the latest change.
+    change: Option<usize>,
+    /// Whether to stop and ask the user first; you decide. false: the user clearly asked for this change, or
+    /// told you to carry on without them (for example, they are away or asleep). true: you had to guess the object
+    /// or the value, or it goes beyond what they asked for, and they are around to answer.
+    ask_user: bool,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct ConsoleArgs {
+    /// Also ordinary messages and warnings. Default: errors, exceptions and failed asserts only.
+    all: Option<bool>,
+    /// Only messages that contain this text, also in the stack.
+    contains: Option<String>,
+    /// Only messages after this number, which every answer gives.
+    since: Option<u32>,
+    /// Newest messages to show. Default 20.
+    limit: Option<usize>,
+    /// Show the whole stack. Default: only the first line of the project's own code.
+    stack: Option<bool>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum PlayAction {
+    Start,
+    Stop,
+    Status,
+    /// Continue after the game was paused by an error.
+    Resume,
+    /// Close the Unity that csunitymcp opened. Never one the user opened.
+    CloseUnity,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct PlayArgs {
+    action: PlayAction,
+    /// For start: scene to begin with, by path or unique name. Default: what Unity's Play button starts.
+    scene: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct PictureArgs {
+    /// Wait this long first, for loading or animations. At most 30.
+    after_seconds: Option<f64>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum UiAct {
+    /// Show what can be clicked now, and why other things cannot.
+    List,
+    Click,
+    /// Fill in a text field.
+    Type,
+    /// Scroll a list until the target is in view.
+    Reveal,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct UiArgs {
+    action: UiAct,
+    /// Path from list, the end of a path, or the text on the button. For list: only what contains this.
+    target: Option<String>,
+    /// For type: the new text.
+    text: Option<String>,
+    /// For click without target: [x, y] in pixels of the latest game_screenshot, from its top left.
+    at: Option<[f64; 2]>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct CodeArgs {
+    /// C# statements, as in a method body; return a value to see it. using lines may stand at the top.
+    /// UnityEngine, UnityEditor, their SceneManagement, System, IO, Linq and Generic are already there.
+    code: String,
+    /// One short sentence for the user, in their language: what the code does and what it changes.
+    purpose: String,
+    /// true: the user is asked first. false only if the code just reads, or does exactly what the user
+    /// asked for or left to you. When you had to guess, or it goes beyond the request: true.
+    ask_user: bool,
+    /// The code is stopped after this long. Default 30, at most 600.
+    seconds: Option<u64>,
+}
+
+/// What a call brings along for asking the user.
+struct Asker {
+    context: RequestContext<RoleServer>,
+    state: Option<String>,
+    replies: Option<rmcp::model::InputResponses>,
+}
+
+type Asked = Result<CallToolResponse, String>;
+
+fn said(text: String) -> CallToolResponse {
+    CallToolResult::success(vec![ContentBlock::text(text)]).into()
+}
+
+#[derive(Clone)]
+struct Server {
+    previews: Arc<Mutex<Vec<Option<Plan>>>>,
+    /// Questions sent to the user and not answered yet: handle, and what about.
+    questions: Arc<Mutex<HashMap<String, String>>>,
+    index: Arc<Mutex<Index>>,
+    jobs: Arc<Jobs>,
+    game: Arc<Game>,
+    root: PathBuf,
+    tool_router: ToolRouter<Self>,
+}
+
+fn page(offset: Option<usize>, limit: Option<usize>, default: usize) -> Page {
+    Page { offset: offset.unwrap_or(0), limit: limit.unwrap_or(default).clamp(1, 500) }
+}
+
+impl Server {
+    /// Runs a question against an index that matches the disk right now.
+    async fn ask(&self, f: impl FnOnce(&Index) -> Reply + Send + 'static) -> Reply {
+        let index = self.index.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut ix = index.lock().unwrap_or_else(|e| e.into_inner());
+            ix.refresh();
+            f(&ix)
+        })
+        .await
+        .map_err(|_| "csunitymcp hit an internal error while answering; the project was not changed.".to_string())?
+    }
+
+    /// Puts the question to the user, not to the model. Only a clear yes counts.
+    /// Since protocol 2026-07-28 the question is the answer to the call, and the
+    /// client repeats the call with the user's reply. Then this returns the
+    /// question to send back. Older clients are asked while the call waits.
+    async fn approved(&self, asker: Asker, subject: String, question: String) -> Result<Option<InputRequiredResult>, String> {
+        const NO: &str = "Nothing was written or run. Do not make this change in another way, such as editing the file directly; tell the user instead.";
+        let judge = |yes: bool| if yes { Ok(None) } else { Err(format!("The user did not approve. {NO}")) };
+        let form = ElicitRequestParams::FormElicitationParams {
+            meta: None,
+            message: question,
+            requested_schema: ElicitationSchema::new(Default::default()),
+        };
+        if let Some(handle) = asker.state {
+            // Each question can be answered once, and only for what it was about.
+            let asked = self.questions.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
+            if asked.as_ref() != Some(&subject) {
+                return Err(format!("This approval does not belong to an open question. {NO}"));
+            }
+            let reply = asker.replies.as_ref().and_then(|r| r.get("approve"));
+            return judge(reply.and_then(|r| r["action"].as_str()) == Some("accept"));
+        }
+        let now = asker.context.meta.client_capabilities().and_then(|c| c.elicitation).is_some_and(|e| e.supports_form());
+        if now {
+            let mut open = self.questions.lock().unwrap_or_else(|e| e.into_inner());
+            let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+            let handle = format!("{time}-{}", open.len());
+            open.insert(handle.clone(), subject);
+            let ask = InputRequests::from([("approve".to_string(), InputRequest::Elicitation(ElicitRequest::new(form)))]);
+            return Ok(Some(InputRequiredResult::new(Some(ask), Some(handle))));
+        }
+        let peer = &asker.context.peer;
+        if !peer.supported_elicitation_modes().contains(&ElicitationMode::Form) {
+            return Err(format!("This MCP client cannot show the user a question. Nothing was written. Ask the user in the conversation instead."));
+        }
+        match peer.create_elicitation_with_timeout(form, Some(Duration::from_secs(600))).await {
+            Ok(r) => judge(r.action == ElicitationAction::Accept),
+            Err(e) => Err(format!("No answer from the user: {e}. {NO}")),
+        }
+    }
+
+    /// Keeps a copy for undo, then writes.
+    async fn write(&self, path: String, before: Vec<u8>, after: Vec<u8>) -> Reply {
+        let root = self.root.clone();
+        let index = self.index.clone();
+        tokio::task::spawn_blocking(move || {
+            // Holding the index keeps two writes from running at once.
+            let _one = index.lock().unwrap_or_else(|e| e.into_inner());
+            let history = History::new(&root);
+            let n = history.add(&path, &before, &after)?;
+            match edit::store(&root, &path, &before, &after) {
+                Ok(how) => Ok(format!("Change {n} written to {path}. {how}\nchange_undo with change={n} puts it back.")),
+                Err(e) => {
+                    if std::fs::read(root.join(&path)).is_ok_and(|b| b == before) {
+                        history.remove(n);
+                        return Err(e);
+                    }
+                    Err(format!("{e}\n{path} differs from before this attempt. Its previous contents are kept in {}.", history.copy_of(n).display()))
+                }
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    async fn editor(&self) -> Result<Option<PathBuf>, String> {
+        let index = self.index.clone();
+        tokio::task::spawn_blocking(move || index.lock().unwrap_or_else(|e| e.into_inner()).editor_exe()).await.map_err(|e| e.to_string())
+    }
+
+    /// Runs something that waits for Unity.
+    async fn unity<T: Send + 'static>(&self, f: impl FnOnce(&std::path::Path) -> Result<T, String> + Send + 'static) -> Result<T, String> {
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || f(&root)).await.map_err(|e| e.to_string())?
+    }
+
+    async fn wait(job: jobs::Job, seconds: u64) -> Reply {
+        tokio::task::spawn_blocking(move || job.report(Duration::from_secs(seconds))).await.map_err(|e| e.to_string())
+    }
+}
+
+#[tool_router]
+impl Server {
+    #[tool(description = "Show how a Unity prefab or scene is built: objects, nesting, components, and what is switched off. Nested prefabs and variants are shown merged.", annotations(read_only_hint = true))]
+    async fn asset_outline(&self, Parameters(a): Parameters<OutlineArgs>) -> Reply {
+        self.ask(move |ix| query::outline(ix, &a.asset, a.under.as_deref(), a.depth.unwrap_or(4), &page(a.offset, a.limit, 80))).await
+    }
+
+    #[tool(description = "Show the stored values of components on one object, or of a material, ScriptableObject or other text asset. References appear as names and paths. Values changed by a prefab override are marked *.", annotations(read_only_hint = true))]
+    async fn component_values(&self, Parameters(a): Parameters<ValuesArgs>) -> Reply {
+        self.ask(move |ix| {
+            query::values(ix, &a.asset, a.object.as_deref(), a.component.as_deref(), a.field.as_deref(), a.max_items.unwrap_or(10))
+        })
+        .await
+    }
+
+    #[tool(description = "Find objects in all prefabs and scenes by name, by component or script, or both.", annotations(read_only_hint = true))]
+    async fn find_objects(&self, Parameters(a): Parameters<FindArgs>) -> Reply {
+        self.ask(move |ix| query::find(ix, a.name.as_deref(), a.component.as_deref(), a.folder.as_deref(), &page(a.offset, a.limit, 40))).await
+    }
+
+    #[tool(description = "Show where an asset is used, or which assets it uses. Good before renaming, deleting or changing something.", annotations(read_only_hint = true))]
+    async fn asset_links(&self, Parameters(a): Parameters<LinksArgs>) -> Reply {
+        let uses = matches!(a.direction, Some(Direction::Uses));
+        self.ask(move |ix| query::links(ix, &a.asset, uses, &page(a.offset, a.limit, 30))).await
+    }
+
+    #[tool(description = "List broken references: missing scripts, missing assets, and links to objects that no longer exist.", annotations(read_only_hint = true))]
+    async fn broken_links(&self, Parameters(a): Parameters<BrokenArgs>) -> Reply {
+        self.ask(move |ix| query::broken(ix, a.folder.as_deref(), a.kind.as_deref(), &page(a.offset, a.limit, 40))).await
+    }
+
+    #[tool(description = "Check whether the C# code compiles and list errors with file and line. Does not need Unity and writes nothing into the project. Answers at once if quick, otherwise returns a job to follow with job_status.", annotations(read_only_hint = true))]
+    async fn compile_check(&self, Parameters(a): Parameters<CompileArgs>) -> Reply {
+        let scripts = self
+            .ask(|ix| {
+                let own = |p: &&String| p.starts_with("Assets/") && p.ends_with(".cs");
+                Ok(ix.files.keys().filter(own).cloned().collect::<Vec<_>>().join("\n"))
+            })
+            .await?;
+        let root = self.root.clone();
+        let job = self.jobs.start("compile", move |j| {
+            jobs::compile(j, &root, a.assembly, a.warnings.unwrap_or(false), scripts.lines().map(str::to_string).collect())
+        })?;
+        Self::wait(job, 45).await
+    }
+
+    #[tool(description = "Run Unity tests and report which passed or failed, with messages, and which project files changed meanwhile. Uses the Unity editor if the project is open in it, otherwise starts Unity without a window. Returns a job to follow with job_status.")]
+    async fn run_tests(&self, Parameters(a): Parameters<TestArgs>) -> Reply {
+        let editor = self.editor().await?;
+        let plan = TestPlan {
+            modes: match a.mode {
+                Mode::Edit => vec![false],
+                Mode::Play => vec![true],
+                Mode::Both => vec![false, true],
+            },
+            tests: a.tests.unwrap_or_default(),
+            assemblies: a.assemblies.unwrap_or_default(),
+        };
+        let root = self.root.clone();
+        let job = self.jobs.start("tests", move |j| jobs::tests(j, &root, editor, plan))?;
+        Self::wait(job, 25).await
+    }
+
+    #[tool(description = "Prepare changes to stored values in one prefab, scene, material or .asset file and show exactly which lines would change. Writes nothing. Changes on objects of a nested prefab become overrides in this file.", annotations(read_only_hint = true))]
+    async fn change_preview(&self, Parameters(a): Parameters<PreviewArgs>) -> Reply {
+        let previews = self.previews.clone();
+        self.ask(move |ix| {
+            let list: Vec<Change> = a
+                .changes
+                .into_iter()
+                .map(|c| Change { object: c.object, component: c.component, field: c.field, value: c.value })
+                .collect();
+            let plan = edit::plan(ix, &a.asset, &list)?;
+            let mut all = previews.lock().unwrap_or_else(|e| e.into_inner());
+            let text = format!("Preview {}. Nothing has been written.\n{}If you are going to ask the user, show them every change listed here first, because the question has room for only a few.", all.len() + 1, plan.report);
+            all.push(Some(plan));
+            // Each holds the whole file twice.
+            if let Some(old) = all.len().checked_sub(6) {
+                all[old] = None;
+            }
+            Ok(text)
+        })
+        .await
+    }
+
+    #[tool(description = "Write a prepared change to disk. You decide with ask_user whether the user is asked first. Refused when the file changed after the preview, or when Unity has unsaved work in it.")]
+    async fn change_apply(&self, context: RequestContext<RoleServer>, RequestState(state): RequestState, InputResponses(replies): InputResponses, Parameters(a): Parameters<ApplyArgs>) -> Asked {
+        let asker = a.ask_user.then_some(Asker { context, state, replies });
+        let slot = a.preview.wrapping_sub(1);
+        let plan = self.previews.lock().unwrap_or_else(|e| e.into_inner()).get(slot).cloned().flatten();
+        let plan = plan.ok_or(format!("There is no open preview {}. Use change_preview first.", a.preview))?;
+        if let Some(asker) = asker
+            && let Some(ask) = self.approved(asker, format!("apply {}", a.preview), edit::question(&format!("Write {} to {}?", if plan.items.len() == 1 { "this change".into() } else { format!("{} changes", plan.items.len()) }, plan.path), &plan.items)).await? {
+            return Ok(ask.into());
+        }
+        let done = self.write(plan.path, plan.before, plan.after).await?;
+        self.previews.lock().unwrap_or_else(|e| e.into_inner())[slot] = None;
+        Ok(said(done))
+    }
+
+    #[tool(description = "Put files back to how they were before a change made with change_apply or run_csharp. You decide with ask_user whether the user is asked first. Refused when the file was changed again since.")]
+    async fn change_undo(&self, context: RequestContext<RoleServer>, RequestState(state): RequestState, InputResponses(replies): InputResponses, Parameters(a): Parameters<UndoArgs>) -> Asked {
+        let asker = a.ask_user.then_some(Asker { context, state, replies });
+        if let Some((n, items)) = History::new(&self.root).get_all(a.change)? {
+            let list = undo::describe(&items);
+            let question = edit::question(&format!("Undo change {n}, made by C# code, in {} files?", items.len()), &list);
+            if let Some(asker) = asker
+                && let Some(ask) = self.approved(asker, format!("undo {n}"), question).await? {
+                return Ok(ask.into());
+            }
+            let index = self.index.clone();
+            let done = self.unity(move |root| {
+                // Holding the index keeps two writes from running at once.
+                let _one = index.lock().unwrap_or_else(|e| e.into_inner());
+                let how = undo::restore(root, &items)?;
+                let back: Vec<edit::Item> = items.into_iter().map(|i| edit::Item { path: i.path, before: i.after, after: i.before }).collect();
+                let again = History::new(root).add_all(&back).map_or(String::new(), |m| format!("\nThis is change {m}; undoing that brings the changes of {n} back."));
+                let more = if list.len() > 30 { format!("\n  ... {} more", list.len() - 30) } else { String::new() };
+                Ok(format!("Change {n} was undone. {how}\n  {}{more}{again}", list[..list.len().min(30)].join("\n  ")))
+            });
+            return Ok(said(done.await?));
+        }
+        let (n, path, before, after) = History::new(&self.root).get(a.change)?;
+        if std::fs::read(self.root.join(&path)).map_err(|e| format!("cannot open {path}: {e}"))? != after {
+            return Err(format!("{path} is no longer as change {n} left it, so it was not touched."));
+        }
+        let question = edit::question(&format!("Undo change {n} in {path}?"), &edit::differences(&after, &before));
+        if let Some(asker) = asker
+            && let Some(ask) = self.approved(asker, format!("undo {n}"), question).await? {
+            return Ok(ask.into());
+        }
+        Ok(said(self.write(path, after, before).await?))
+    }
+
+    #[tool(description = "Read Unity's console: errors by default, with file and line, repeated ones counted. Also works after Unity was closed.", annotations(read_only_hint = true))]
+    async fn console_log(&self, Parameters(a): Parameters<ConsoleArgs>) -> Reply {
+        let wanted = Wanted {
+            all: a.all.unwrap_or(false),
+            contains: a.contains,
+            since: a.since,
+            limit: a.limit.unwrap_or(20).clamp(1, 200),
+            stack: a.stack.unwrap_or(false),
+        };
+        self.unity(move |root| game::console(root, wanted)).await
+    }
+
+    #[tool(description = "Start or stop the game in Unity's Play Mode. Opens Unity minimised if the project is closed. The game talks to the servers and accounts it is set up for, so start it only when the user asked for that or left the work to you; otherwise tell the user and ask first. A game the user started is never stopped.")]
+    async fn play_mode(&self, Parameters(a): Parameters<PlayArgs>) -> Reply {
+        let game = self.game.clone();
+        match a.action {
+            PlayAction::Start => {
+                let scene = match a.scene {
+                    Some(s) => Some(
+                        self.ask(move |ix| {
+                            let s = if s.ends_with(".unity") { s } else { format!("{s}.unity") };
+                            query::resolve(ix, &s)
+                        })
+                        .await?,
+                    ),
+                    None => None,
+                };
+                let (root, editor) = (self.root.clone(), self.editor().await?);
+                let job = self.jobs.start("starting the game", move |j| game.start(j, &root, editor, scene))?;
+                Self::wait(job, 45).await
+            }
+            PlayAction::Stop => self.unity(move |root| game.stop(root)).await,
+            PlayAction::CloseUnity => self.unity(move |root| game.close(root)).await,
+            PlayAction::Status => self.unity(game::status).await,
+            PlayAction::Resume => self.unity(game::resume).await,
+        }
+    }
+
+    #[tool(description = "Look at Unity's Game view, with its UI. Outside Play Mode it shows the open scene.", annotations(read_only_hint = true))]
+    async fn game_screenshot(&self, Parameters(a): Parameters<PictureArgs>) -> Asked {
+        tokio::time::sleep(Duration::from_secs_f64(a.after_seconds.unwrap_or(0.0).clamp(0.0, 30.0))).await;
+        let (text, bytes) = self.unity(game::picture).await?;
+        use base64::Engine;
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        Ok(CallToolResult::success(vec![ContentBlock::text(text), ContentBlock::image(data, "image/jpeg")]).into())
+    }
+
+    #[tool(description = "Use the running game's UI: list what can be clicked, click, type into a field, or scroll something into view. Only in a game started with play_mode. Never click something that buys, spends, sends, deletes or cannot be undone unless the user named that very action. A general request such as trying every button does not cover it: skip those, and ask the user about them at the end.")]
+    async fn ui_action(&self, Parameters(a): Parameters<UiArgs>) -> Reply {
+        let op = match a.action {
+            UiAct::List => return self.unity(move |root| game::elements(root, a.target.as_deref())).await,
+            UiAct::Click => "click",
+            UiAct::Type => "type",
+            UiAct::Reveal => "reveal",
+        };
+        if a.target.is_none() && (a.at.is_none() || op != "click") {
+            return Err(format!("{op} needs a target. action=list shows what there is."));
+        }
+        if op == "type" && a.text.is_none() {
+            return Err("type needs text.".into());
+        }
+        let at = a.at.filter(|_| a.target.is_none()).map(|[x, y]| (x, y));
+        self.unity(move |root| game::act(root, op, a.target, a.text, at)).await
+    }
+
+    #[tool(description = "Run C# inside the Unity editor, for what no other tool here does: look something up, create or change objects and assets, or inspect and drive the running game started with play_mode. Prefer the other tools where they fit. Opens Unity minimised if the project is closed. Refused while the user has unsaved work or runs the game. The code can do anything on this computer, and change_undo puts back only files in Assets: keep to the project, never delete files, use the network or show dialogs unless the user asked for that. Scene changes are kept only if the code saves them (EditorSceneManager.SaveOpenScenes), assets with AssetDatabase.SaveAssets. Tells which project files changed.")]
+    async fn run_csharp(&self, context: RequestContext<RoleServer>, RequestState(state): RequestState, InputResponses(replies): InputResponses, Parameters(a): Parameters<CodeArgs>) -> Asked {
+        if a.code.trim().is_empty() {
+            return Err("There is no code to run.".into());
+        }
+        if a.ask_user {
+            let flat = |s: &str, n: usize| {
+                let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+                if s.chars().count() > n { s.chars().take(n).collect::<String>() + "..." } else { s }
+            };
+            let question = format!("Run C# code in Unity? {}\nThe code, {} lines: {}", flat(&a.purpose, 160), a.code.trim().lines().count(), flat(&a.code, 400));
+            if let Some(ask) = self.approved(Asker { context, state, replies }, format!("run {}", a.code), question).await? {
+                return Ok(ask.into());
+            }
+        }
+        let (game, root, editor) = (self.game.clone(), self.root.clone(), self.editor().await?);
+        let seconds = a.seconds.unwrap_or(30).clamp(1, 600);
+        let job = self.jobs.start("C# code", move |j| code::run(j, &game, &root, editor, &a.code, seconds))?;
+        Ok(said(Self::wait(job, 45).await?))
+    }
+
+    #[tool(description = "See how a compile or test job is going, or get its result.", annotations(read_only_hint = true))]
+    async fn job_status(&self, Parameters(a): Parameters<JobArgs>) -> Reply {
+        Self::wait(self.jobs.get(a.job)?, a.wait_seconds.unwrap_or(20).min(50)).await
+    }
+
+    #[tool(description = "Stop a running job: a compile, tests, or the start of the game. A Unity editor the user opened is never closed.")]
+    async fn job_cancel(&self, Parameters(a): Parameters<CancelArgs>) -> Reply {
+        let jobs = self.jobs.clone();
+        tokio::task::spawn_blocking(move || jobs.cancel(a.job)).await.map_err(|e| e.to_string())?
+    }
+}
+
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for Server {
+    fn get_info(&self) -> ServerConfig {
+        let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(format!(
+            "Reads and tests the Unity project at {}, and changes stored values. Afterwards tell the user what was changed. When a change is refused, tell the user; never edit the asset file directly instead. It can also play the game: play_mode, then game_screenshot, ui_action and console_log to check your work, and play_mode stop when done. run_csharp does in the editor what the other tools cannot.",
+            self.root.display()
+        ));
+        info.server_info = Implementation::new("csunitymcp", env!("CARGO_PKG_VERSION"));
+        info
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let arg = std::env::args().nth(1).or_else(|| std::env::var("CSUNITYMCP_PROJECT").ok());
+    let Some(arg) = arg else {
+        eprintln!("usage: csunitymcp <path to a Unity project>");
+        std::process::exit(2);
+    };
+    let root = std::path::absolute(&arg)?;
+    if !root.join("Assets").is_dir() || !root.join("ProjectSettings").is_dir() {
+        eprintln!("{} is not a Unity project: it needs Assets and ProjectSettings folders", root.display());
+        std::process::exit(2);
+    }
+    unity::Bridge::new(&root).announce();
+    let server = Server {
+        index: Arc::new(Mutex::new(Index::new(root.clone()))),
+        jobs: Arc::default(),
+        game: Arc::default(),
+        previews: Arc::default(),
+        questions: Arc::default(),
+        root,
+        tool_router: Server::tool_router(),
+    };
+    // Build the index right away so the first question does not wait for it.
+    let index = server.index.clone();
+    std::thread::spawn(move || index.lock().unwrap_or_else(|e| e.into_inner()).refresh());
+    server.serve(rmcp::transport::stdio()).await?.waiting().await?;
+    // Reading stdin cannot be interrupted, so do not wait for it.
+    std::process::exit(0);
+}

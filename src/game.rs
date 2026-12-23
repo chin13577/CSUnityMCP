@@ -1,0 +1,487 @@
+//! Plays the game in the Unity editor, looks at it, uses its UI and reads the
+//! console. All of it goes through the add-on; Unity is opened when needed.
+
+use crate::jobs::{changes, files, holds_files, Files, Job};
+use crate::unity::{self, Bridge, Miss, State};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::fmt::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Answer {
+    pub status: String,
+    pub message: String,
+    pub scene: String,
+    pub playing: bool,
+    pub paused: bool,
+    pub ours: bool,
+    pub launched: bool,
+    pub width: u32,
+    pub height: u32,
+    pub game_seconds: f64,
+    pub elements: Vec<Element>,
+    #[serde(default)]
+    pub how: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub notes: Vec<String>,
+    #[serde(default)]
+    pub references: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct Element {
+    pub path: String,
+    pub kind: String,
+    pub label: String,
+    pub problem: String,
+}
+
+impl Answer {
+    pub fn describe(&self) -> String {
+        if !self.playing {
+            return format!("The game is not running. Open in Unity: {}", self.scene);
+        }
+        format!(
+            "The game is {}{}, started by {}, {:.0} s ago. Scenes: {}",
+            if self.paused { "PAUSED" } else { "running" },
+            if self.paused { " (Error Pause in Unity's console does this; play_mode resume continues)" } else { "" },
+            if self.ours { "csunitymcp" } else { "the user" },
+            self.game_seconds,
+            self.scene
+        )
+    }
+}
+
+#[derive(Default)]
+pub struct Game {
+    /// Project files as they were before the game was started.
+    before: Mutex<Option<Files>>,
+}
+
+/// Sends one request to the add-on of an open editor.
+pub fn ask(root: &Path, mut body: Value, finish: Duration, job: Option<&Job>) -> Result<Answer, String> {
+    let pid = match unity::state(root)? {
+        State::Open(pid) => pid,
+        State::Batch(pid) => return Err(format!("A windowless Unity (process {pid}) is using this project. Try again when it is done.")),
+        State::Closed => return Err("This project is not open in Unity. play_mode with action=start opens it.".into()),
+    };
+    let bridge = Bridge::new(root);
+    let stop = || job.is_some_and(Job::cancelled);
+    let beat = bridge.ready(pid, Duration::from_secs(60), &stop).ok_or(
+        "This project is open in Unity, but the csunitymcp add-on is not answering. Either it is not installed, or Unity is busy or showing a dialog. Nothing was done.",
+    )?;
+    let code = body["op"].as_str().is_some_and(|o| o.starts_with("code"));
+    if !beat.can_play || code && !beat.can_run_code {
+        return Err("The csunitymcp package in this Unity project is too old for this. Update it in Window > CSUnityMCP.".into());
+    }
+    body["scene"] = body.get("scene").cloned().unwrap_or(json!(""));
+    let a: Answer = bridge.exchange(pid, "ask.json", "answer.json", body, finish, &stop).map_err(|m| match m {
+        Miss::Busy => "Unity has not finished an earlier request yet. Try again.".to_string(),
+        Miss::Withdrawn => "Unity did not react, so the request was withdrawn. It may be busy or showing a dialog.".into(),
+        Miss::Unconfirmed => "Unity took the request but has not confirmed it. It may be loading or showing a dialog. play_mode with action=status tells more.".into(),
+        Miss::Gone => "Unity was closed or crashed meanwhile. console_log shows the last messages.".into(),
+        Miss::Failed(e) => format!("cannot reach the add-on: {e}"),
+    })?;
+    if a.status == "done" { Ok(a) } else { Err(a.message) }
+}
+
+const SHORT: Duration = Duration::from_secs(40);
+
+impl Game {
+    /// Opens Unity if the project is closed. False: cancelled meanwhile.
+    pub fn opened(&self, job: &Job, root: &Path, editor: &Path, needs: &str, out: &mut String) -> Result<bool, String> {
+        if unity::state(root)? != State::Closed {
+            return Ok(true);
+        }
+        let Some(took) = open(job, root, editor, needs)? else { return Ok(false) };
+        let _ = writeln!(out, "Unity was closed, so csunitymcp opened it minimised ({:.0} s). It closes when this session ends, or with play_mode close_unity.", took.as_secs_f64());
+        Ok(true)
+    }
+
+    pub fn start(&self, job: &Job, root: &Path, editor: Option<PathBuf>, scene: Option<String>) -> Result<String, String> {
+        let before = files(root);
+        let mut out = String::new();
+        let editor = editor.ok_or("The Unity version this project uses is not installed in Unity Hub. Set CSUNITYMCP_EDITOR to its Unity.exe.");
+        if unity::state(root)? == State::Closed && !self.opened(job, root, &editor?, "Editor/GameControl.cs", &mut out)? {
+            return Ok("Cancelled. The Unity that was being opened was closed again.".into());
+        }
+        job.note("starting the game");
+        let from = last_log(root);
+        let a = ask(root, json!({"op": "play", "scene": scene.unwrap_or_default()}), Duration::from_secs(300), Some(job)).map_err(|e| format!("{out}{e}"))?;
+        *self.before.lock().unwrap_or_else(|e| e.into_inner()) = Some(before);
+        std::thread::sleep(Duration::from_millis(1500));
+        let _ = writeln!(out, "{}", a.describe());
+        out.push_str(&problems(root, from));
+        Ok(out)
+    }
+
+    pub fn stop(&self, root: &Path) -> Result<String, String> {
+        let a = ask(root, json!({"op": "stop"}), Duration::from_secs(90), None)?;
+        let mut out = if a.message.is_empty() { "The game was stopped.\n".to_string() } else { format!("{}\n", a.message) };
+        if let Some(before) = self.before.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            std::thread::sleep(Duration::from_millis(500));
+            out.push_str(&changes(&before, &files(root)).unwrap_or("Project files: none changed since the game was started\n".into()));
+        }
+        if a.launched {
+            out.push_str("Unity is still open, minimised. It closes when this session ends, or with play_mode close_unity.\n");
+        }
+        Ok(out)
+    }
+
+    pub fn close(&self, root: &Path) -> Result<String, String> {
+        ask(root, json!({"op": "quit"}), SHORT, None)?;
+        let begun = Instant::now();
+        while begun.elapsed() < Duration::from_secs(40) {
+            if unity::state(root)? == State::Closed {
+                return Ok("The Unity that csunitymcp had opened is closed.".into());
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        Ok("Unity is closing, but has not ended yet.".into())
+    }
+}
+
+pub fn status(root: &Path) -> Result<String, String> {
+    match unity::state(root)? {
+        State::Closed => Ok("The project is not open in Unity.".into()),
+        _ => ask(root, json!({"op": "status"}), SHORT, None).map(|a| a.describe()),
+    }
+}
+
+pub fn resume(root: &Path) -> Result<String, String> {
+    ask(root, json!({"op": "resume"}), SHORT, None).map(|a| a.describe())
+}
+
+/// The Game view as a JPEG, and what is known about it.
+pub fn picture(root: &Path) -> Result<(String, Vec<u8>), String> {
+    let a = ask(root, json!({"op": "shot"}), SHORT, None)?;
+    let file = Bridge::new(root).dir.join("shot.jpg");
+    let bytes = std::fs::read(&file).map_err(|e| format!("cannot read the picture: {e}"))?;
+    Ok((format!("Game view, {}x{} pixels. {}", a.width, a.height, a.describe()), bytes))
+}
+
+pub fn elements(root: &Path, contains: Option<&str>) -> Result<String, String> {
+    let a = ask(root, json!({"op": "ui"}), SHORT, None)?;
+    let want = contains.unwrap_or("").to_lowercase();
+    let list: Vec<&Element> =
+        a.elements.iter().filter(|e| e.path.to_lowercase().contains(&want) || e.label.to_lowercase().contains(&want)).collect();
+    let (ready, other): (Vec<&Element>, Vec<&Element>) = list.into_iter().partition(|e| e.problem.is_empty());
+    let mut out = format!("{} can be used now, {} cannot. Scenes: {}\n", ready.len(), other.len(), a.scene);
+    for e in ready.iter().chain(&other).take(120) {
+        let label = e.label.replace('\n', " ");
+        let label = if label.is_empty() { String::new() } else { format!(" \"{}\"", label.chars().take(60).collect::<String>()) };
+        let why = if e.problem.is_empty() { String::new() } else { format!("  [{}]", e.problem) };
+        let _ = writeln!(out, "{} ({}){label}{why}", e.path, e.kind);
+    }
+    if ready.len() + other.len() > 120 {
+        let _ = writeln!(out, "... {} more; narrow it down with target", ready.len() + other.len() - 120);
+    }
+    Ok(out)
+}
+
+pub fn act(root: &Path, op: &str, target: Option<String>, text: Option<String>, at: Option<(f64, f64)>) -> Result<String, String> {
+    let from = last_log(root);
+    let (x, y) = at.unwrap_or_default();
+    let name = target.clone().unwrap_or(format!("position {x:.0}, {y:.0}"));
+    ask(root, json!({"op": op, "target": target.unwrap_or_default(), "text": text.unwrap_or_default(), "at": at.is_some(), "x": x, "y": y}), SHORT, None)?;
+    // Give the game a moment to react, so errors it causes are reported here.
+    std::thread::sleep(Duration::from_millis(900));
+    let after = status(root).unwrap_or_else(|e| e);
+    Ok(format!("Done: {op} {name}\n{after}\n{}", problems(root, from)))
+}
+
+const PACKAGE: &str = "com.csunitymcp.testbridge";
+
+/// Why opening Unity would be of no use: without the add-on, or with one from
+/// before the game could be played, nothing could control or close it.
+fn unusable(root: &Path, needs: &str) -> Option<String> {
+    let packages = root.join("Packages");
+    let manifest: Value = std::fs::read(packages.join("manifest.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let mut places = vec![];
+    if packages.join(PACKAGE).is_dir() {
+        places.push(packages.join(PACKAGE));
+    } else {
+        let Some(from) = manifest["dependencies"][PACKAGE].as_str() else {
+            return Some("The csunitymcp package is not installed in this Unity project, so Unity was not opened. The README of csunitymcp tells how to add it.".into());
+        };
+        if let Some(path) = from.strip_prefix("file:") {
+            places.push(packages.join(path));
+        } else if let Ok(all) = std::fs::read_dir(root.join("Library/PackageCache")) {
+            places.extend(all.flatten().filter(|d| d.file_name().to_string_lossy().starts_with(&format!("{PACKAGE}@"))).map(|d| d.path()));
+        }
+    }
+    // Not downloaded yet: Unity fetches it while opening.
+    if places.is_empty() || places.iter().any(|p| p.join(needs).is_file()) {
+        return None;
+    }
+    Some("The csunitymcp package in this Unity project is too old for this, so Unity was not opened. Open the project and update it in Window > CSUnityMCP.".into())
+}
+
+/// Opens the project in a minimised Unity that ends with this server.
+fn open(job: &Job, root: &Path, editor: &Path, needs: &str) -> Result<Option<Duration>, String> {
+    if let Some(why) = unusable(root, needs) {
+        return Err(why);
+    }
+    if holds_files(&root.join("Temp/__Backupscenes")) {
+        return Err("Unity did not close properly last time and still has scene backups for this project. It was not opened, because it would wait for an answer about them. Open it yourself and choose whether to recover the scenes.".into());
+    }
+    let dir = unity::data_dir().join("editor").join(unity::project_key(root));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let log = dir.join("Editor.log");
+    let begun = Instant::now();
+    let mut cmd = Command::new(editor);
+    cmd.arg("-projectPath").arg(root).arg("-logFile").arg(&log).arg("-csunitymcpServer").arg(std::process::id().to_string());
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("cannot start {}: {e}", editor.display()))?;
+    let pid = child.id();
+    let bridge = Bridge::new(root);
+    let mut windows = vec![];
+    loop {
+        // Often, because Unity's loading screen takes the keyboard from whatever
+        // the user is typing in until it is hidden.
+        for _ in 0..8 {
+            std::thread::sleep(Duration::from_millis(25));
+            minimise(pid, &mut windows);
+        }
+        job.note(format!("opening the project in Unity, {:.0} s so far", begun.elapsed().as_secs_f64()));
+        if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
+            return Err(format!("Unity ended while opening the project ({s}). Its log: {}", log.display()));
+        }
+        if bridge.heartbeat(pid).is_some_and(|(h, age)| !h.compiling && age < Duration::from_secs(2)) {
+            return Ok(Some(begun.elapsed()));
+        }
+        // Until it has answered once, nobody can have worked in it.
+        if job.cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        if begun.elapsed() > Duration::from_secs(1200) {
+            return Err(format!("Unity has been opening the project for 20 minutes without the csunitymcp add-on answering. It may show a dialog, for instance about compile errors, or the package is not installed. It was left open. Its log: {}", log.display()));
+        }
+    }
+}
+
+/// Minimises each window of the process once and hides the loading screen, so
+/// that they do not get in the way.
+/// Dialogs are left visible, because someone has to answer them.
+#[cfg(windows)]
+fn minimise(pid: u32, done: &mut Vec<isize>) {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe extern "system" fn each(w: HWND, list: LPARAM) -> windows_sys::core::BOOL {
+        // SAFETY: `list` is the vector handed to EnumWindows below.
+        unsafe { (*(list as *mut Vec<isize>)).push(w as isize) };
+        1
+    }
+    let mut all: Vec<isize> = vec![];
+    // SAFETY: plain Win32 calls on window handles, which may have become invalid;
+    // the calls then just fail.
+    unsafe {
+        EnumWindows(Some(each), &raw mut all as LPARAM);
+        for w in all {
+            let mut owner = 0;
+            GetWindowThreadProcessId(w as HWND, &mut owner);
+            let style = GetWindowLongW(w as HWND, GWL_STYLE) as u32;
+            if owner != pid || IsWindowVisible(w as HWND) == 0 {
+                continue;
+            }
+            let mut name = [0u16; 32];
+            let len = GetClassNameW(w as HWND, name.as_mut_ptr(), name.len() as i32).max(0) as usize;
+            if String::from_utf16_lossy(&name[..len]) == "UnitySplashWindow" {
+                ShowWindowAsync(w as HWND, SW_HIDE);
+            } else if style & WS_MINIMIZEBOX != 0 && !done.contains(&w) {
+                ShowWindowAsync(w as HWND, SW_SHOWMINNOACTIVE);
+                done.push(w);
+            }
+        }
+    }
+}
+#[cfg(not(windows))]
+fn minimise(_: u32, _: &mut Vec<isize>) {}
+
+// ---- Console
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Line {
+    n: u32,
+    count: u32,
+    time_ms: u64,
+    #[serde(rename = "type")]
+    kind: String,
+    message: String,
+    stack: String,
+    playing: bool,
+}
+
+pub struct Wanted {
+    pub all: bool,
+    pub contains: Option<String>,
+    pub since: Option<u32>,
+    pub limit: usize,
+    pub stack: bool,
+}
+
+fn read(root: &Path) -> Option<Vec<Line>> {
+    let file = Bridge::new(root).dir.join("console.ndjson");
+    let text = |p: PathBuf| std::fs::read(p).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
+    let now = text(file.clone())?;
+    let old = text(file.with_extension("ndjson.old")).unwrap_or_default();
+    Some(old.lines().chain(now.lines()).filter_map(|l| serde_json::from_str(l).ok()).collect())
+}
+
+pub fn last_log(root: &Path) -> u32 {
+    // The add-on writes four times a second.
+    std::thread::sleep(Duration::from_millis(300));
+    read(root).and_then(|l| l.last().map(|l| l.n)).unwrap_or(0)
+}
+
+fn is_problem(l: &Line) -> bool {
+    l.kind != "Log" && l.kind != "Warning"
+}
+
+/// First line in the stack that lies in the project's own scripts.
+fn place(l: &Line) -> Option<String> {
+    let at = regex::Regex::new(r"(?:\(at |in )?(?:\S:)?[^\s():]*?(Assets/[^:()]+\.cs):(\d+)").ok()?;
+    let stack = l.stack.replace('\\', "/");
+    at.captures(&stack).map(|c| format!("{}:{}", &c[1], &c[2]))
+}
+
+fn show(lines: &[Line], limit: usize, stack: bool, out: &mut String) {
+    // The same message from the same place counts as one.
+    let mut groups: Vec<(Line, u32)> = vec![];
+    for l in lines {
+        match groups.iter_mut().find(|(g, _)| g.kind == l.kind && g.message == l.message && g.stack == l.stack) {
+            Some((g, c)) => {
+                *c += l.count;
+                (g.n, g.time_ms) = (l.n, l.time_ms);
+            }
+            None => groups.push((l.clone(), l.count)),
+        }
+    }
+    groups.sort_by_key(|(g, _)| g.n);
+    let skipped = groups.len().saturating_sub(limit);
+    if skipped > 0 {
+        let _ = writeln!(out, "... {skipped} older ones not shown");
+    }
+    for (l, count) in &groups[skipped..] {
+        let message = l.message.trim();
+        let short: String = message.chars().take(if stack { 4000 } else { 600 }).collect();
+        let _ = write!(out, "{} {short}", if l.kind == "Log" { "Log:".into() } else { format!("{}:", l.kind.to_uppercase()) });
+        if short.len() < message.len() {
+            out.push_str("...");
+        }
+        if *count > 1 {
+            let _ = write!(out, "  (x{count})");
+        }
+        if let Some(p) = place(l) {
+            let _ = write!(out, "  at {p}");
+        }
+        out.push_str(if l.playing { "\n" } else { "  [not in Play Mode]\n" });
+        if stack {
+            for s in l.stack.lines().filter(|s| !s.trim().is_empty()).take(15) {
+                let _ = writeln!(out, "    {}", s.trim());
+            }
+        }
+    }
+}
+
+/// Errors since `from`, for answers about something else.
+fn problems(root: &Path, from: u32) -> String {
+    let lines: Vec<Line> = read(root).unwrap_or_default().into_iter().filter(|l| l.n > from && is_problem(l)).collect();
+    if lines.is_empty() {
+        return "Console: no new errors\n".into();
+    }
+    let mut out = "Console, new errors:\n".to_string();
+    show(&lines, 5, false, &mut out);
+    out
+}
+
+/// Everything the console got since `from`.
+pub fn messages(root: &Path, from: u32) -> String {
+    let lines: Vec<Line> = read(root).unwrap_or_default().into_iter().filter(|l| l.n > from).collect();
+    if lines.is_empty() {
+        return "Console: nothing new\n".into();
+    }
+    let mut out = "Console:\n".to_string();
+    show(&lines, 20, false, &mut out);
+    out
+}
+
+pub fn console(root: &Path, w: Wanted) -> Result<String, String> {
+    let open = matches!(unity::state(root)?, State::Open(_));
+    if open {
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let Some(all) = read(root) else {
+        return Err("No console messages have been recorded. The csunitymcp package has to be installed in this Unity project, in version 0.3.0 or later, and Unity opened once.".into());
+    };
+    let last = all.last().map_or(0, |l| l.n);
+    let since = w.since.unwrap_or(0);
+    let want = w.contains.as_deref().unwrap_or("").to_lowercase();
+    let lines: Vec<Line> = all
+        .into_iter()
+        .filter(|l| l.n > since && (w.all || is_problem(l)) && (l.message.to_lowercase().contains(&want) || l.stack.to_lowercase().contains(&want)))
+        .collect();
+    let mut out = String::new();
+    if !open {
+        out.push_str("Unity is not open; these are from the last time it was.\n");
+    }
+    if lines.is_empty() {
+        let _ = writeln!(out, "No {} since {}.", if w.all { "messages" } else { "errors" }, if since > 0 { format!("message {since}") } else { "Unity was opened".into() });
+    }
+    show(&lines, w.limit, w.stack, &mut out);
+    let _ = writeln!(out, "To see only newer messages next time: since={last}");
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_messages_are_counted_and_placed() {
+        let l = |n, m: &str, s: &str| Line { n, count: 2, time_ms: 0, kind: "Error".into(), message: m.into(), stack: s.into(), playing: true };
+        let stack = "UnityEngine.Debug:LogError (object)\nShop:Buy () (at Assets/Script/My Shop/Shop.cs:42)\n";
+        let mut out = String::new();
+        show(&[l(1, "a", stack), l(2, "b", "  at X.Y () in C:\\g\\Assets\\X.cs:7 "), l(3, "a", stack)], 9, false, &mut out);
+        assert_eq!(out, "ERROR: b  (x2)  at Assets/X.cs:7\nERROR: a  (x4)  at Assets/Script/My Shop/Shop.cs:42\n");
+    }
+
+    #[test]
+    fn unity_is_opened_only_for_a_package_that_can_play() {
+        let root = std::env::temp_dir().join(format!("csunitymcp-package-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let manifest = |deps: &str| {
+            std::fs::create_dir_all(root.join("Packages")).unwrap();
+            std::fs::write(root.join("Packages/manifest.json"), format!("{{\"dependencies\":{{{deps}}}}}")).unwrap();
+        };
+        let git = format!("\"{PACKAGE}\":\"https://github.com/x/y.git?path=/unity/{PACKAGE}#v0.3.0\"");
+        let cached = |name: &str, file: &str| {
+            let dir = root.join(format!("Library/PackageCache/{PACKAGE}@{name}/Editor"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(file), "").unwrap();
+        };
+        manifest("");
+        assert!(unusable(&root, "Editor/GameControl.cs").unwrap().contains("not installed"));
+        manifest(&git);
+        assert_eq!(unusable(&root, "Editor/GameControl.cs"), None, "not downloaded yet");
+        cached("0123456789ab", "TestBridge.cs");
+        assert!(unusable(&root, "Editor/GameControl.cs").unwrap().contains("too old"));
+        cached("ba9876543210", "GameControl.cs");
+        assert_eq!(unusable(&root, "Editor/GameControl.cs"), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}

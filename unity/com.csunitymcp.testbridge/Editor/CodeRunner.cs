@@ -1,0 +1,216 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
+using System.Text;
+using System.Threading;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+
+namespace CSUnityMCP
+{
+    /// Runs C# that csunitymcp has compiled outside the project. The code starts
+    /// only when nothing is unsaved, so whatever is unsaved afterwards is its own.
+    static class CodeRunner
+    {
+        internal class Outcome
+        {
+            public string how, text;
+            public List<string> notes = new List<string>();
+        }
+
+        const string LeftKey = "CSUnityMCP.LeftByCode";
+        const int MostText = 20000;
+
+        /// Files the compiler needs to know the types that are loaded here.
+        internal static List<string> References()
+        {
+            var files = new List<string>();
+            foreach (var a in AppDomain.CurrentDomain.GetAssemblies())
+                if (!a.IsDynamic && !string.IsNullOrEmpty(a.Location) && File.Exists(a.Location))
+                    files.Add(a.Location);
+            return files;
+        }
+
+        /// Why code may not run now, or null.
+        internal static string Obstacle(bool ourGame, string nothing = " The code was not run.")
+        {
+            if (TestBridge.Testing)
+                return "Unity is running tests for csunitymcp." + nothing;
+            if (EditorApplication.isPlayingOrWillChangePlaymode)
+                return ourGame ? null : "The user is running the game, so it was left alone." + nothing;
+            var unsaved = new List<string>(TestBridge.Unsaved());
+            var left = SessionState.GetString(LeftKey, "").Split('\n');
+            foreach (var path in DirtyAssets())
+                if (Array.IndexOf(left, path) < 0)
+                    unsaved.Add(path);
+            return unsaved.Count == 0 ? null
+                : "Unity has unsaved work in " + Listed(unsaved) + "." + nothing + " Nothing was saved or discarded.";
+        }
+
+        static string Listed(List<string> names) =>
+            string.Join(", ", names.GetRange(0, Math.Min(8, names.Count))) + (names.Count > 8 ? $" and {names.Count - 8} more" : "");
+
+        static List<string> DirtyAssets()
+        {
+            var paths = new SortedSet<string>(StringComparer.Ordinal);
+            foreach (var o in Resources.FindObjectsOfTypeAll<UnityEngine.Object>())
+                if (EditorUtility.IsPersistent(o) && EditorUtility.IsDirty(o))
+                {
+                    var path = AssetDatabase.GetAssetPath(o);
+                    if (path.StartsWith("Assets/"))
+                        paths.Add(path);
+                }
+            return new List<string>(paths);
+        }
+
+        internal static Outcome Run(string file, float seconds)
+        {
+            var symbols = Path.ChangeExtension(file, ".pdb");
+            var assembly = Assembly.Load(File.ReadAllBytes(file), File.Exists(symbols) ? File.ReadAllBytes(symbols) : null);
+            var entry = (Func<object>)Delegate.CreateDelegate(typeof(Func<object>), assembly.GetType("CodeFromAI").GetMethod("Run"));
+            var editing = !EditorApplication.isPlaying;
+            var scenes = editing ? OpenScenes() : null;
+            var outcome = new Outcome();
+            var gate = new object();
+            var over = false;
+            var main = Thread.CurrentThread;
+            var ended = new ManualResetEvent(false);
+            var watch = new Thread(() =>
+            {
+                if (ended.WaitOne(TimeSpan.FromSeconds(seconds)))
+                    return;
+                lock (gate)
+                    if (!over)
+                        main.Abort();
+            }) { IsBackground = true };
+            watch.Start();
+            try
+            {
+                var result = entry();
+                // Reading the result can run the code's own iterators.
+                outcome.text = Describe(result);
+                outcome.how = "returned";
+                lock (gate)
+                    over = true;
+            }
+            catch (ThreadAbortException)
+            {
+                Thread.ResetAbort();
+                over = true;
+                outcome.how = "stopped";
+                outcome.text = "";
+            }
+            catch (Exception e)
+            {
+                lock (gate)
+                    over = true;
+                outcome.how = "threw";
+                outcome.text = Trace(e);
+            }
+            finally
+            {
+                ended.Set();
+            }
+            if (editing)
+                Tidy(scenes, outcome);
+            return outcome;
+        }
+
+        static string Trace(Exception e)
+        {
+            var text = new StringBuilder($"{e.GetType().Name}: {e.Message}\n");
+            for (var inner = e.InnerException; inner != null; inner = inner.InnerException)
+                text.Append($"because of {inner.GetType().Name}: {inner.Message}\n");
+            foreach (var line in (e.StackTrace ?? "").Split('\n'))
+            {
+                if (line.Contains("CSUnityMCP.CodeRunner"))
+                    break;
+                text.Append(line.TrimEnd()).Append('\n');
+            }
+            return Cut(text.ToString());
+        }
+
+        static string Describe(object value)
+        {
+            if (value is string s)
+                return Cut(s);
+            if (!(value is IEnumerable list) || value is UnityEngine.Object)
+                return One(value);
+            var text = new StringBuilder();
+            var n = 0;
+            foreach (var item in list)
+            {
+                if (++n > 200 || text.Length > MostText)
+                {
+                    text.Append("... and more\n");
+                    break;
+                }
+                text.Append(One(item)).Append('\n');
+            }
+            return Cut(n == 0 ? "an empty list" : text.ToString());
+        }
+
+        static string One(object value)
+        {
+            if (value is UnityEngine.Object o)
+            {
+                if (o == null)
+                    return "null";
+                var path = AssetDatabase.GetAssetPath(o);
+                return $"{o.name} ({o.GetType().Name}{(path == "" ? "" : ", " + path)})";
+            }
+            return value == null ? "null" : Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        static string Cut(string s) => s.Length <= MostText ? s : s.Substring(0, MostText) + "\n... cut off";
+
+        // ---- What the code left behind
+
+        static SceneSetup[] OpenScenes()
+        {
+            for (var i = 0; i < SceneManager.sceneCount; i++)
+                if (string.IsNullOrEmpty(SceneManager.GetSceneAt(i).path))
+                    return null;
+            return EditorSceneManager.GetSceneManagerSetup();
+        }
+
+        static void Tidy(SceneSetup[] before, Outcome outcome)
+        {
+            if (EditorApplication.isPlayingOrWillChangePlaymode)
+            {
+                EditorApplication.ExitPlaymode();
+                outcome.notes.Add("The code tried to start the game. That was called off; use play_mode.");
+            }
+            var stage = PrefabStageUtility.GetCurrentPrefabStage();
+            if (stage != null && stage.scene.isDirty)
+            {
+                var path = stage.assetPath;
+                stage.ClearDirtiness();
+                StageUtility.GoToMainStage();
+                PrefabStageUtility.OpenPrefab(path);
+                outcome.notes.Add($"NOT KEPT: changes to {path} in Prefab Mode that the code did not save.");
+            }
+            var unsaved = TestBridge.Unsaved();
+            if (unsaved.Length > 0 && before != null)
+            {
+                // Everything was saved before the code ran, within this same tick.
+                EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+                EditorSceneManager.RestoreSceneManagerSetup(before);
+                outcome.notes.Add("NOT KEPT: scene changes that the code did not save (" + string.Join(", ", unsaved)
+                    + "). The scenes were loaded again as they are on disk. To keep changes, save in the same code: EditorSceneManager.SaveOpenScenes().");
+            }
+            else if (unsaved.Length > 0)
+                outcome.notes.Add("Unsaved in Unity now: " + string.Join(", ", unsaved) + ".");
+            var assets = DirtyAssets();
+            SessionState.SetString(LeftKey, string.Join("\n", assets));
+            if (assets.Count > 0)
+                outcome.notes.Add("Changed in Unity but NOT SAVED to disk: " + Listed(assets) + ". AssetDatabase.SaveAssets() saves them.");
+            // So that files the code wrote have their .meta before it is told what changed.
+            AssetDatabase.Refresh();
+        }
+    }
+}
