@@ -1,109 +1,109 @@
 # CSUnityMCP
 
-MCP server ที่ให้ AI (เช่น Claude Code) ทำงานกับโปรเจกต์ Unity ได้: อ่านและแก้ prefab กับ scene, เล่นเกมและกดปุ่ม, อ่าน Console, รันเทส และรันโค้ด C#
-งานอ่านและแก้ค่าไม่ต้องเปิด Unity ตัว server เป็น `.exe` ไฟล์เดียวบน Windows
+*[อ่านภาษาไทย](README.th.md)*
 
-*An MCP server for Unity projects on Windows: read and edit prefabs and scenes, play the game, read the console, run tests and C# code.*
+An MCP server that lets an AI assistant such as Claude Code work on Unity projects: read and edit prefabs and scenes, play the game and press its buttons, read the Console, run tests, and run C# code.
+Reading and editing values does not need Unity to be open. The server is a single `.exe` for Windows.
 
-## ติดตั้ง
-ต้องมี Windows, Unity 6 (ทดสอบกับ 6000.5), [git](https://git-scm.com/download/win) และ Claude Code หรือโปรแกรมอื่นที่ใช้ MCP ได้
+## Installation
+You need Windows, Unity 6 (tested with 6000.5), [git](https://git-scm.com/download/win), and Claude Code or another MCP client.
 
-1. เพิ่มบรรทัดนี้ใน `dependencies` ของ `Packages/manifest.json` แล้วกลับไปที่ Unity ให้โหลด package
+1. Add this line to `dependencies` in `Packages/manifest.json`, then switch to Unity and let it load the package:
    ```json
    "com.csunitymcp.testbridge": "https://github.com/chin13577/CSUnityMCP.git?path=/unity/com.csunitymcp.testbridge#v0.4.1",
    ```
-2. ใน Unity เปิด `Window > CSUnityMCP` แล้วกด **Install server**
-3. กด **Copy MCP settings for this project** แล้ววางลงในไฟล์ `.mcp.json` ที่โฟลเดอร์ของโปรเจกต์
-   ถ้ามีไฟล์นี้อยู่แล้ว ให้เพิ่มเฉพาะส่วน `csunitymcp` เข้าไปใน `mcpServers` อย่าวางทับทั้งไฟล์
-4. เปิด session ใหม่ของ Claude Code ในโฟลเดอร์ของโปรเจกต์ แล้วอนุญาต `csunitymcp`
-5. พิมพ์ `/mcp` ต้องเห็น `csunitymcp` เป็น connected แล้วลองถาม "scene ที่เปิดอยู่มี object อะไรบ้าง"
+2. In Unity, open `Window > CSUnityMCP` and click **Install server**.
+3. Click **Copy MCP settings for this project** and paste the result into `.mcp.json` in the project folder.
+   If that file already exists, add only the `csunitymcp` part to its `mcpServers`. Do not replace the whole file.
+4. Start a new Claude Code session in the project folder and approve `csunitymcp`.
+5. Type `/mcp`. `csunitymcp` should be listed as connected. Then try asking "Which objects are in the open scene?"
 
-ถ้ามี Unity MCP ตัวอื่นอยู่ ให้ปิดใน `/mcp` เพื่อไม่ให้ AI สลับไปใช้ตัวนั้น
+If you have another Unity MCP server, turn it off in `/mcp` so that the AI does not switch between them.
 
-### ใช้คนเดียวโดยไม่กระทบทีม
-อย่า commit `Packages/manifest.json`, `Packages/packages-lock.json` และ `.mcp.json` ที่เปลี่ยนไป
-`.mcp.json` มี path ในเครื่องของแต่ละคน ควรใส่ไว้ใน `.gitignore`
+### Using it without affecting your team
+Do not commit the changes to `Packages/manifest.json`, `Packages/packages-lock.json` and `.mcp.json`.
+`.mcp.json` contains paths on your own computer, so it is best listed in `.gitignore`.
 
-### อัปเดต
-กด **Check for updates** แล้ว **Update to ...** ใน `Window > CSUnityMCP` จากนั้นเปิด session ใหม่
+### Updating
+Click **Check for updates** and then **Update to ...** in `Window > CSUnityMCP`, and start a new session.
 
-### ถอนออก
-ลบ `csunitymcp` ออกจาก `.mcp.json`, ลบบรรทัด `com.csunitymcp.testbridge` ออกจาก `Packages/manifest.json` และลบโฟลเดอร์ `%LOCALAPPDATA%\csunitymcp`
-(โฟลเดอร์นี้เก็บประวัติสำหรับ `change_undo` ของทุกโปรเจกต์ด้วย)
+### Uninstalling
+Remove `csunitymcp` from `.mcp.json`, remove the `com.csunitymcp.testbridge` line from `Packages/manifest.json`, and delete the folder `%LOCALAPPDATA%\csunitymcp`.
+(That folder also holds the `change_undo` history of all your projects.)
 
-### ถ้าติดตั้งไม่ผ่าน
-- Unity โหลด package ไม่ได้: พิมพ์ `git --version` ใน terminal ถ้าไม่เจอ ให้ลง git แล้วปิดเปิด Unity Hub กับ Unity
-- หา Unity ไม่เจอ: ตั้ง environment variable `CSUNITYMCP_EDITOR` เป็น path ของ `Unity.exe`
+### Troubleshooting
+- Unity cannot load the package: run `git --version` in a terminal. If git is not found, install it, then restart Unity Hub and Unity.
+- Unity is not found: set the environment variable `CSUNITYMCP_EDITOR` to the path of `Unity.exe`.
 
-## Tool
-| ชื่อ | ใช้ทำอะไร |
+## Tools
+| Name | What it does |
 |---|---|
-| `asset_outline` | โครงสร้างของ prefab หรือ scene |
-| `component_values` | ค่าของ component, material หรือ ScriptableObject |
-| `find_objects` | หา object ตามชื่อ, component หรือ script |
-| `asset_links` | asset ถูกใช้ที่ไหน หรือใช้อะไรบ้าง |
-| `broken_links` | reference ที่เสีย |
-| `compile_check` | เช็ก compile ด้วย dotnet |
-| `run_tests` | รันเทส EditMode และ PlayMode และบอกว่ามีไฟล์ไหนถูกเพิ่ม ลบ หรือเขียนระหว่างเทส (ไม่กู้คืนให้) |
-| `change_preview` | เตรียมแก้ค่าใน prefab, scene, material หรือ `.asset` และแสดงบรรทัดที่จะเปลี่ยน ไม่เขียนไฟล์ |
-| `change_apply` | เขียนตามที่เตรียมไว้ |
-| `change_undo` | คืนไฟล์ก่อนแก้ ทั้งที่แก้ด้วย `change_apply` และ `run_csharp` |
-| `play_mode` | เริ่มหรือหยุดเกม ถ้าโปรเจกต์ปิดอยู่จะเปิด Unity แบบย่อหน้าต่างให้ |
-| `game_screenshot` | ถ่ายภาพ Game view พร้อม UI |
-| `ui_action` | ดูว่ากดอะไรได้ กดปุ่ม พิมพ์ในช่อง เลื่อน list |
-| `console_log` | อ่าน error และข้อความใน Console พร้อมไฟล์และบรรทัด อ่านได้แม้ Unity ปิดไปแล้ว |
-| `run_csharp` | รันโค้ด C# ใน Unity Editor สำหรับงานที่ tool อื่นทำไม่ได้ |
-| `job_status`, `job_cancel` | ดูสถานะหรือยกเลิก compile, เทส การเปิดเกม และโค้ด C# ที่ยังไม่เริ่มรัน |
+| `asset_outline` | Shows the structure of a prefab or scene |
+| `component_values` | Shows the values of a component, material or ScriptableObject |
+| `find_objects` | Finds objects by name, component or script |
+| `asset_links` | Shows where an asset is used, or what it uses |
+| `broken_links` | Finds broken references |
+| `compile_check` | Checks that the code compiles, using dotnet |
+| `run_tests` | Runs EditMode and PlayMode tests, and reports files that were added, deleted or written meanwhile (it does not restore them) |
+| `change_preview` | Prepares a change to values in a prefab, scene, material or `.asset` and shows the lines that would change. Writes nothing |
+| `change_apply` | Writes a prepared change |
+| `change_undo` | Restores files changed by `change_apply` or `run_csharp` |
+| `play_mode` | Starts or stops the game. Opens Unity minimised if the project is closed |
+| `game_screenshot` | Takes a picture of the Game view, including the UI |
+| `ui_action` | Lists what can be pressed, clicks buttons, types into fields, scrolls lists |
+| `console_log` | Reads Console errors and messages with file and line, even after Unity was closed |
+| `run_csharp` | Runs C# code in the Unity Editor, for work the other tools cannot do |
+| `job_status`, `job_cancel` | Shows or cancels a compile, a test run, starting the game, or C# code that has not started yet |
 
-## การแก้ค่า
-- แก้ได้: ตัวเลข, ข้อความ, เปิดปิด, enum (ใส่เป็นเลข) และ reference ส่วนอื่นของไฟล์เหมือนเดิมทุก byte
-- ของใน prefab ซ้อนจะเก็บเป็น override ในไฟล์ที่แก้ ไม่แตะ prefab ต้นทาง
-- AI ตัดสินเองว่าจะถามผู้ใช้ก่อนเขียนไหม (`ask_user`): สั่งชัดหรือฝากให้ทำเองจะไม่ถาม ต้องเดาหรือเกินที่สั่งจะถาม
-- ไม่เขียนเมื่อไฟล์เปลี่ยนไปหลังดูตัวอย่าง หรือเมื่อ Unity กำลัง Play หรือมีงานที่ยังไม่ save ในไฟล์นั้น
-- ถ้า Unity เปิดอยู่ Unity จะโหลดไฟล์ใหม่ให้ Ctrl+Z ใน Unity ย้อนไม่ได้ ให้ใช้ `change_undo` ซึ่งเก็บไว้ 200 ครั้งล่าสุด หรือไม่เกิน 50 MB ต่อโปรเจกต์
-- แก้ด้วย tool นี้ไม่ได้ ให้ใช้ `run_csharp`: เพิ่มหรือลบ object, component และช่องของ list, ช่องที่ยังไม่เคย save ลงไฟล์,
-  list ของเลขจำนวนเต็มที่มาจาก prefab ซ้อน, ช่อง reference ว่างที่ไม่รู้ชนิด
+## Changing values
+- Numbers, text, on/off, enums (as a number) and references can be changed. The rest of the file stays the same, byte for byte.
+- Changes to objects inside a nested prefab are stored as overrides in the edited file. The source prefab is not touched.
+- The AI decides whether to ask you before writing (`ask_user`). It does not ask when you gave a clear instruction or left the work to it. It asks when it has to guess or would go beyond what you asked for.
+- Nothing is written if the file changed after the preview, if Unity is in Play Mode, or if that file has unsaved work in Unity.
+- If Unity is open, it reloads the file. Ctrl+Z in Unity cannot undo the change; use `change_undo`. It keeps the last 200 changes, up to 50 MB per project.
+- This tool cannot do the following; use `run_csharp` instead: add or remove objects, components and list items, set fields that were never saved to the file,
+  change integer lists that come from a nested prefab, or set empty reference fields of unknown type.
 
-## การเล่นเกม
-- เกมต่อ server และใช้บัญชีตามที่โปรเจกต์ตั้งไว้ ควรใช้บัญชีทดสอบ
-- ไม่เริ่มเมื่อมีงานยังไม่ save ไม่หยุดและไม่กดปุ่มในเกมที่ผู้ใช้เริ่มเอง
-- เดินต่อได้แม้ Unity อยู่ข้างหลังหรือย่ออยู่ และไม่แตะเมาส์จริง
-- Unity ที่ MCP เปิดเองจะปิดเมื่อ session จบ เว้นแต่ผู้ใช้เข้ามาใช้หน้าต่างนั้นแล้วหรือมีงานยังไม่ save
-- กดได้เฉพาะสิ่งที่รับ event ของ UI (uGUI) ลาก, กดค้าง, คีย์บอร์ด และ UI Toolkit ยังไม่ได้
+## Playing the game
+- The game connects to the server and uses the account that the project is set up with. Use a test account.
+- It does not start while there is unsaved work, and it does not stop a game that you started or press buttons in it.
+- The game keeps running while Unity is in the background or minimised, and your mouse is not used.
+- A Unity editor that the server opened closes when the session ends, unless you have started using its window or it has unsaved work.
+- Only things that receive uGUI events can be pressed. Dragging, holding, the keyboard and UI Toolkit are not supported yet.
 
-## การรันโค้ด C#
-- โค้ดทำได้ทุกอย่างเท่าที่โปรแกรมบนเครื่องทำได้ รวมถึงนอกโปรเจกต์ ไม่มีกรงกั้น
-- `change_undo` ย้อนไฟล์ใน `Assets` ที่โค้ดแก้ สร้าง ลบ หรือย้ายได้ โดยย้อนครบทุกไฟล์หรือไม่ย้อนเลย
-  - ย้อนไม่ได้: ไฟล์นอก `Assets`, การเปลี่ยนที่เกิดระหว่างเล่นเกม, ส่วนที่เกิน 50 MB และไฟล์เดิมที่ git ไม่มี (โปรเจกต์ไม่ใช้ git หรือไฟล์อยู่ใน `.gitignore`) กรณีไฟล์ใน `Assets` จะบอกไว้ในผลลัพธ์
-- AI ตัดสินเองว่าจะถามก่อนรันไหม (`ask_user`) ถ้าอยากให้ถามทุกครั้ง อย่าอนุญาต `run_csharp` ถาวรใน Claude Code
-- ไม่รันเมื่อมีงานยังไม่ save หรือเมื่อผู้ใช้กำลังเล่นเกมเอง
-- หยุดเองเมื่อเกินเวลา (ปกติ 30 วินาที) ยกเว้นโค้ดที่ค้างอยู่ในคำสั่งของ Unity เอง เช่นหน้าต่างถามยืนยัน
-- Scene ที่โค้ดไม่ได้ save จะกลับเป็นเหมือนในไฟล์ และทุกครั้งจะบอกว่าไฟล์ไหนเปลี่ยน
-- ใช้ได้เฉพาะ class ที่เป็น `public`
+## Running C# code
+- The code can do anything a program on your computer can do, also outside the project. **It is not sandboxed.**
+- `change_undo` can restore files in `Assets` that the code changed, created, deleted or moved. It restores all of them or none.
+  - It cannot restore files outside `Assets`, changes made while the game is running, anything beyond 50 MB, or existing files that git does not have (projects without git, or files in `.gitignore`). For files in `Assets`, the result says so.
+- The AI decides whether to ask before running code (`ask_user`). To be asked every time, do not permanently allow `run_csharp` in Claude Code.
+- It does not run while there is unsaved work or while you are playing the game yourself.
+- It stops at a time limit (normally 30 seconds), except for code that is stuck inside Unity itself, such as a confirmation dialog.
+- Scene changes that the code did not save are put back to what is in the file, and every run reports which files changed.
+- Only `public` classes can be used.
 
-## Package ใน Unity
-จำเป็นสำหรับการเล่นเกม ถ่ายภาพ อ่าน Console และรันโค้ด C# และเมื่อต้องการรันเทสหรือแก้ค่าขณะโปรเจกต์เปิดอยู่ใน Unity
-Package ทำงานใน Editor เท่านั้น ไม่ save ไม่ทิ้งงาน และไม่หยุดเกมของผู้ใช้
+## The Unity package
+The package is needed to play the game, take pictures, read the Console and run C# code, and to run tests or change values while the project is open in Unity.
+It works only in the Editor. It does not save or discard your work, and it does not stop your game.
 
-หน้าต่าง `Window > CSUnityMCP`:
-- ดูสถานะการเชื่อมต่อและเวอร์ชัน
-- `Install server` วาง `.exe` ที่ `%LOCALAPPDATA%\csunitymcp\bin`
-- `Check for updates` และ `Update to ...` อัปเดตทั้ง package และ `.exe` ส่วน session ที่เปิดอยู่ใช้ตัวเดิมต่อจนปิด
-- `Copy MCP settings for this project` คัดลอกค่าสำหรับ `.mcp.json`
+The window `Window > CSUnityMCP`:
+- shows the connection and the version
+- `Install server` puts the `.exe` in `%LOCALAPPDATA%\csunitymcp\bin`
+- `Check for updates` and `Update to ...` update the package and the `.exe`. Sessions that are already open keep using the old one until they end
+- `Copy MCP settings for this project` copies the settings for `.mcp.json`
 
-## ข้อจำกัด
-- ของใน fbx, obj และ psd ที่วางเป็น prefab อ่านไม่ได้ จะบอกไว้ในคำตอบ
-- ไม่อ่าน `Library/PackageCache` จึงแยกไม่ได้ว่า asset ที่หาไม่เจอถูกลบ หรืออยู่ใน package จะขึ้นว่า "unsure"
-- `compile_check` ใช้ `.csproj` ที่ Unity สร้างไว้ และจะเตือนเมื่อมี `.cs` ที่ยังไม่อยู่ในนั้น
-- ไฟล์ชั่วคราวทั้งหมดอยู่ที่ `%LOCALAPPDATA%\csunitymcp`
+## Limitations
+- The contents of fbx, obj and psd files placed as prefabs cannot be read. The answer says so.
+- `Library/PackageCache` is not read, so a missing asset may have been deleted or may be in a package. These are marked "unsure".
+- `compile_check` uses the `.csproj` files that Unity generated, and warns about `.cs` files that are not in them yet.
+- All temporary files are in `%LOCALAPPDATA%\csunitymcp`.
 
-## สำหรับคนที่จะแก้โค้ด
-ใช้ Rust 1.95 ขึ้นไป รัน `cargo build --release` จะได้ `target\release\csunitymcp.exe` และ `cargo test` สำหรับเทส
+## Development
+Use Rust 1.95 or later. `cargo build --release` creates `target\release\csunitymcp.exe`, and `cargo test` runs the tests.
 
-### ออกเวอร์ชันใหม่
-1. แก้เลขเวอร์ชันใน `Cargo.toml` และ `unity/com.csunitymcp.testbridge/package.json` ให้ตรงกัน และแก้เลขในขั้นตอนติดตั้งข้างบน
-2. รัน `pack.ps1`
-3. commit, ติด tag `vX.Y.Z` แล้ว push ทั้งคู่
+### Releasing a new version
+1. Set the same version in `Cargo.toml` and `unity/com.csunitymcp.testbridge/package.json`, and update it in the installation steps of `README.md` and `README.th.md`.
+2. Run `pack.ps1`.
+3. Commit, add the tag `vX.Y.Z`, and push both.
 
 ## License
-[MIT](LICENSE) ส่วน library ที่รวมอยู่ใน `.exe` ดูที่ [THIRD_PARTY_NOTICES.txt](unity/com.csunitymcp.testbridge/Server~/THIRD_PARTY_NOTICES.txt)
+[MIT](LICENSE). For the libraries inside the `.exe`, see [THIRD_PARTY_NOTICES.txt](unity/com.csunitymcp.testbridge/Server~/THIRD_PARTY_NOTICES.txt).
