@@ -61,6 +61,7 @@
 - `InternalEditorUtility.LoadSerializedFileAndForget` เรียก `OnEnable` และ `OnValidate` ของคลาสในสำเนา คลาสที่เก็บตัวเองใน static จะเสีย จึงใช้เฉพาะคลาสที่ไม่มีโค้ดแบบนี้
   ส่วน `SaveToSerializedFileAndForget` ไม่รับ object ที่อยู่ในไฟล์ของโปรเจกต์แล้ว
 - `EditorJsonUtility.ToJson` ยังแสดง GUID ของ asset ที่หายไปแล้ว จึงแยกจากช่องที่ถูกล้างได้
+- สคริปต์ที่เขียนค่าใน `OnValidate` เปลี่ยน prefab ในหน่วยความจำตอนโหลดโดยไม่ติดธง แต่ติดธงหลังโหลดสคริปต์ใหม่ ถ้าเป็น prefab ซ้อน ธงติดที่ object ชนิด `UnityEngine.Object` ซึ่งเก็บ override (`PrefabInstance`)
 - `AssetDatabase.SaveAssetIfDirty` เรียก `AssetModificationProcessor.OnWillSaveAssets` ก่อนเขียนไฟล์
 
 ไม่ได้เทียบ: ParticleSystem, ไฟล์ `.asset`, prefab ของ asset สำเร็จรูป, และช่องที่มีเพียงฝั่งเดียว

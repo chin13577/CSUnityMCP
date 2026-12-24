@@ -49,7 +49,8 @@ namespace CSUnityMCP
                 return null;
             var unsaved = UsersWork();
             return unsaved.Count == 0 ? null
-                : "Unity has unsaved work in " + Listed(unsaved) + Kinds(unsaved) + "." + nothing + " Nothing was saved or discarded." + hint;
+                : "Unity has unsaved work in " + unsaved.Count + (unsaved.Count == 1 ? " file" : " files") + Kinds(unsaved) + "." + nothing
+                    + " Nothing was saved or discarded." + hint + "\nMarked as changed; scripts that run in the editor can cause this too, not only the user:\n" + Detailed(unsaved);
         }
 
         /// What the user has not saved, in words; empty when there is nothing.
@@ -72,6 +73,53 @@ namespace CSUnityMCP
 
         static string Listed(List<string> names) =>
             string.Join(", ", names.GetRange(0, Math.Min(8, names.Count))) + (names.Count > 8 ? $" and {names.Count - 8} more" : "");
+
+        /// Every name on its own line, with the objects in it that are marked as changed.
+        static string Detailed(List<string> names)
+        {
+            const int mostNames = 200, mostMarks = 5;
+            var marks = new Dictionary<string, List<string>>();
+            foreach (var (name, o) in Marked())
+            {
+                if (!marks.TryGetValue(name, out var list))
+                    marks[name] = list = new List<string>();
+                list.Add(Mark(o));
+            }
+            var text = new StringBuilder();
+            foreach (var name in names.GetRange(0, Math.Min(mostNames, names.Count)))
+            {
+                text.Append("  ").Append(name);
+                if (marks.TryGetValue(name, out var list))
+                {
+                    list.Sort(StringComparer.Ordinal);
+                    text.Append(": ").Append(string.Join("; ", list.GetRange(0, Math.Min(mostMarks, list.Count))));
+                    if (list.Count > mostMarks)
+                        text.Append($"; and {list.Count - mostMarks} more");
+                }
+                text.Append('\n');
+            }
+            if (names.Count > mostNames)
+                text.Append($"  and {names.Count - mostNames} more files\n");
+            return text.ToString().TrimEnd();
+        }
+
+        /// Where in its file an object is and what it is, such as "Panel/Title (Image)".
+        static string Mark(UnityEngine.Object o)
+        {
+            // Unity has no class of its own for the overrides of a nested prefab.
+            if (o.GetType() == typeof(UnityEngine.Object))
+                using (var stored = new SerializedObject(o))
+                {
+                    var source = AssetDatabase.GetAssetPath(stored.FindProperty("m_SourcePrefab")?.objectReferenceValue);
+                    return string.IsNullOrEmpty(source) ? "an object without a class" : $"overrides of the nested prefab {source}";
+                }
+            var place = o is Component c ? c.transform : o is GameObject g ? g.transform : null;
+            var path = o.name;
+            if (place != null)
+                for (place = place.parent; place != null; place = place.parent)
+                    path = place.name + "/" + path;
+            return $"{path} ({o.GetType().Name})";
+        }
 
         const string Settings = "import settings of ";
 
@@ -98,6 +146,14 @@ namespace CSUnityMCP
         static List<string> DirtyAssets()
         {
             var names = new SortedSet<string>(StringComparer.Ordinal);
+            foreach (var (name, _) in Marked())
+                names.Add(name);
+            names.RemoveWhere(OnDisk.Same);
+            return new List<string>(names);
+        }
+
+        static IEnumerable<(string name, UnityEngine.Object o)> Marked()
+        {
             foreach (var o in Resources.FindObjectsOfTypeAll<UnityEngine.Object>())
                 if (EditorUtility.IsPersistent(o) && EditorUtility.IsDirty(o))
                 {
@@ -105,12 +161,10 @@ namespace CSUnityMCP
                     if (!path.StartsWith("Assets/"))
                         continue;
                     if (o is AssetImporter)
-                        names.Add(Settings + path);
+                        yield return (Settings + path, o);
                     else if (Savable(o, path))
-                        names.Add(path);
+                        yield return (path, o);
                 }
-            names.RemoveWhere(OnDisk.Same);
-            return new List<string>(names);
         }
 
         /// Unity marks shaders as changed just from using them. It never writes

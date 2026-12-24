@@ -132,7 +132,7 @@ dependencies = [
 
 [[package]]
 name = "csunitymcp"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "anyhow",
  "base64",

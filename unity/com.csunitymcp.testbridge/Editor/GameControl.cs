@@ -850,7 +850,7 @@ namespace CSUnityMCP
             more?.Invoke(answer);
             var versions = OtherVersion(Current.server);
             if (versions != null && status == "refused")
-                answer.message += " " + versions;
+                answer.message += "\n" + versions;
             else if (versions != null)
                 answer.notes.Add(versions);
             for (var attempt = 0; ; attempt++)
