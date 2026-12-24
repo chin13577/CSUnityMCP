@@ -48,24 +48,56 @@ namespace CSUnityMCP
                 if (Array.IndexOf(left, path) < 0)
                     unsaved.Add(path);
             return unsaved.Count == 0 ? null
-                : "Unity has unsaved work in " + Listed(unsaved) + "." + nothing + " Nothing was saved or discarded.";
+                : "Unity has unsaved work in " + Listed(unsaved) + Kinds(unsaved) + "." + nothing + " Nothing was saved or discarded.";
         }
 
         static string Listed(List<string> names) =>
             string.Join(", ", names.GetRange(0, Math.Min(8, names.Count))) + (names.Count > 8 ? $" and {names.Count - 8} more" : "");
 
+        const string Settings = "import settings of ";
+
+        /// How many of each file type, such as " (2 .prefab, 1 .mat)".
+        static string Kinds(List<string> names)
+        {
+            var counts = new SortedDictionary<string, int>(StringComparer.Ordinal);
+            foreach (var name in names)
+            {
+                var kind = name.StartsWith(Settings) ? "import settings" : Path.GetExtension(name).ToLowerInvariant();
+                if (kind == "")
+                    kind = name.StartsWith("Assets/") ? "without extension" : "untitled scene";
+                counts.TryGetValue(kind, out var n);
+                counts[kind] = n + 1;
+            }
+            var parts = new List<string>();
+            foreach (var kind in counts)
+                parts.Add($"{kind.Value} {kind.Key}");
+            return " (" + string.Join(", ", parts) + ")";
+        }
+
+        /// Assets and import settings with changes that Unity can still save.
         static List<string> DirtyAssets()
         {
-            var paths = new SortedSet<string>(StringComparer.Ordinal);
+            var names = new SortedSet<string>(StringComparer.Ordinal);
             foreach (var o in Resources.FindObjectsOfTypeAll<UnityEngine.Object>())
                 if (EditorUtility.IsPersistent(o) && EditorUtility.IsDirty(o))
                 {
                     var path = AssetDatabase.GetAssetPath(o);
-                    if (path.StartsWith("Assets/"))
-                        paths.Add(path);
+                    if (!path.StartsWith("Assets/"))
+                        continue;
+                    if (o is AssetImporter)
+                        names.Add(Settings + path);
+                    else if (Savable(o, path))
+                        names.Add(path);
                 }
-            return new List<string>(paths);
+            return new List<string>(names);
         }
+
+        /// Unity marks shaders as changed just from using them. It never writes
+        /// those, or other imported files such as textures, models and scripts,
+        /// so the mark means nothing there and saving does not clear it.
+        static bool Savable(UnityEngine.Object o, string path) =>
+            // Unity calls prefabs foreign too, but does save them.
+            AssetDatabase.IsNativeAsset(o) || path.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase);
 
         internal static Outcome Run(string file, float seconds)
         {
@@ -208,7 +240,8 @@ namespace CSUnityMCP
             var assets = DirtyAssets();
             SessionState.SetString(LeftKey, string.Join("\n", assets));
             if (assets.Count > 0)
-                outcome.notes.Add("Changed in Unity but NOT SAVED to disk: " + Listed(assets) + ". AssetDatabase.SaveAssets() saves them.");
+                outcome.notes.Add("Changed in Unity but NOT SAVED to disk: " + Listed(assets) + Kinds(assets)
+                    + ". AssetDatabase.SaveAssets() saves assets, AssetImporter.SaveAndReimport() saves import settings.");
             // So that files the code wrote have their .meta before it is told what changed.
             AssetDatabase.Refresh();
         }
