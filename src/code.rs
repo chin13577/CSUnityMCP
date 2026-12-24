@@ -50,6 +50,18 @@ fn wrap(code: &str) -> String {
     format!("{}\npublic static class CodeFromAI\n{{\npublic static object Run()\n{{\n#line 1 \"code\"\n{}\n#line hidden\nreturn null;\n}}\n}}\n", head.join("\n"), body.join("\n"))
 }
 
+/// Calls in the code that would save or throw away what the user has not saved.
+pub fn endangers(code: &str) -> Vec<&'static str> {
+    const CALLS: [&str; 12] = [
+        "SaveAssets", "SaveOpenScenes", "SaveScene", "SaveCurrentModifiedScenesIfUserWantsTo", "OpenScene", "NewScene", "CloseScene",
+        "RestoreSceneManagerSetup", "ExecuteMenuItem",
+        // Leaving Prefab Mode makes Unity ask about the changes, and wait.
+        "GoToMainStage", "GoBackToPreviousStage", "OpenPrefab",
+    ];
+    let word = |c: &str| regex::Regex::new(&format!(r"\b{c}\s*\(")).is_ok_and(|r| r.is_match(code));
+    CALLS.into_iter().filter(|c| word(c) || *c == "SaveScene" && word("SaveScenes")).collect()
+}
+
 /// The dotnet program and C# compiler inside a Unity installation.
 fn compiler(editor: &Path) -> Option<(PathBuf, PathBuf)> {
     let data = editor.parent()?.join("Data");
@@ -95,14 +107,14 @@ fn compile(editor: &Path, dir: &Path, name: &str, code: &str, references: &[Stri
     Err(format!("The code does not compile, so nothing was run. Line and column:\n{}", errors.join("\n")))
 }
 
-pub fn run(job: &Job, game: &Game, root: &Path, editor: Option<PathBuf>, code: &str, seconds: u64) -> Result<String, String> {
+pub fn run(job: &Job, game: &Game, root: &Path, editor: Option<PathBuf>, code: &str, seconds: u64, beside: bool) -> Result<String, String> {
     let editor = editor.ok_or("The Unity version this project uses is not installed in Unity Hub. Set CSUNITYMCP_EDITOR to its Unity.exe.")?;
     let mut out = String::new();
     if !game.opened(job, root, &editor, "Editor/CodeRunner.cs", &mut out)? {
         return Ok("Cancelled. The Unity that was being opened was closed again.".into());
     }
     job.note("waiting for Unity to be ready");
-    let ready = game::ask(root, json!({"op": "code prepare"}), Duration::from_secs(300), Some(job)).map_err(|e| format!("{out}{e}"))?;
+    let ready = game::ask(root, json!({"op": "code prepare", "theirs": beside}), Duration::from_secs(300), Some(job)).map_err(|e| format!("{out}{e}"))?;
     let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let name = format!("CodeFromAI{time}");
     let work = Work(Bridge::new(root).dir.join(&name));
@@ -118,7 +130,7 @@ pub fn run(job: &Job, game: &Game, root: &Path, editor: Option<PathBuf>, code: &
     job.note("running the code in Unity");
     // Once it runs, only its time limit stops it, so this does not listen to
     // cancelling any more.
-    let a = game::ask(root, json!({"op": "code run", "target": dll, "seconds": seconds}), Duration::from_secs(seconds + 60), None).map_err(|e| format!("{out}{e}"))?;
+    let a = game::ask(root, json!({"op": "code run", "target": dll, "seconds": seconds, "theirs": beside}), Duration::from_secs(seconds + 60), None).map_err(|e| format!("{out}{e}"))?;
     let _ = match a.how.as_str() {
         "returned" => writeln!(out, "The code ran. Result:\n{}", a.text.trim_end()),
         "threw" => writeln!(out, "THE CODE FAILED part way; what it did before that stays done:\n{}", a.text.trim_end()),
@@ -149,6 +161,13 @@ pub fn run(job: &Job, game: &Game, root: &Path, editor: Option<PathBuf>, code: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calls_that_save_or_close_are_found() {
+        assert_eq!(endangers("AssetDatabase.SaveAssets (); EditorSceneManager.OpenScene(\"a\");"), ["SaveAssets", "OpenScene"]);
+        assert_eq!(endangers("StageUtility.GoToMainStage();"), ["GoToMainStage"]);
+        assert!(endangers("AssetDatabase.SaveAssetIfDirty(m); MyOpenScene(1);").is_empty());
+    }
 
     #[test]
     fn using_lines_move_out_and_line_numbers_stay() {

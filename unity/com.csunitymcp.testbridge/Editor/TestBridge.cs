@@ -213,14 +213,17 @@ namespace CSUnityMCP
                 return "The request was too old." + Nothing;
             if (!swap.path.StartsWith("Assets/") || Array.IndexOf(swap.path.Split('/', '\\'), "..") >= 0)
                 return "Only files in Assets can be changed." + Nothing;
-            if (EditorApplication.isPlayingOrWillChangePlaymode)
-                return "Unity is in Play Mode. The game was not stopped." + Nothing + GameControl.HowToStop;
             if (Stage != "")
                 return "Unity is running tests for csunitymcp." + Nothing;
 
             var stage = PrefabStageUtility.GetCurrentPrefabStage();
             var isScene = swap.path.EndsWith(".unity", StringComparison.OrdinalIgnoreCase);
             var isOpen = false;
+            if (EditorApplication.isPlaying != EditorApplication.isPlayingOrWillChangePlaymode)
+                return "Unity is just starting or stopping the game. Try again in a moment." + Nothing;
+            // Other files can be loaded again while the game runs.
+            if (isScene && EditorApplication.isPlaying)
+                return "Unity is in Play Mode, and a scene cannot be loaded again then. The game was not stopped." + Nothing + GameControl.HowToStop;
             if (isScene)
             {
                 for (var i = 0; i < SceneManager.sceneCount; i++)

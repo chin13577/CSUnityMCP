@@ -36,19 +36,38 @@ namespace CSUnityMCP
         }
 
         /// Why code may not run now, or null.
-        internal static string Obstacle(bool ourGame, string nothing = " The code was not run.")
+        internal static string Obstacle(bool mayUseGame, string nothing = null, bool beside = false)
         {
+            // Other callers have no way to go on beside the user.
+            var hint = nothing == null ? " If the user agrees, run_csharp with beside_user=true runs it anyway." : "";
+            nothing = nothing ?? " The code was not run.";
             if (TestBridge.Testing)
                 return "Unity is running tests for csunitymcp." + nothing;
             if (EditorApplication.isPlayingOrWillChangePlaymode)
-                return ourGame ? null : "The game is running and was left alone." + nothing + GameControl.HowToStop;
+                return mayUseGame || beside ? null : "The game is running and was left alone." + nothing + GameControl.HowToStop + hint;
+            if (beside)
+                return null;
+            var unsaved = UsersWork();
+            return unsaved.Count == 0 ? null
+                : "Unity has unsaved work in " + Listed(unsaved) + Kinds(unsaved) + "." + nothing + " Nothing was saved or discarded." + hint;
+        }
+
+        /// What the user has not saved, in words; empty when there is nothing.
+        internal static string UnsavedByUser()
+        {
+            var unsaved = UsersWork();
+            return unsaved.Count == 0 ? "" : Listed(unsaved) + Kinds(unsaved);
+        }
+
+        /// Everything unsaved, except what earlier code left behind.
+        static List<string> UsersWork()
+        {
             var unsaved = new List<string>(TestBridge.Unsaved());
             var left = SessionState.GetString(LeftKey, "").Split('\n');
             foreach (var path in DirtyAssets())
                 if (Array.IndexOf(left, path) < 0)
                     unsaved.Add(path);
-            return unsaved.Count == 0 ? null
-                : "Unity has unsaved work in " + Listed(unsaved) + Kinds(unsaved) + "." + nothing + " Nothing was saved or discarded.";
+            return unsaved;
         }
 
         static string Listed(List<string> names) =>
@@ -123,6 +142,8 @@ namespace CSUnityMCP
             var entry = (Func<object>)Delegate.CreateDelegate(typeof(Func<object>), assembly.GetType("CodeFromAI").GetMethod("Run"));
             var editing = !EditorApplication.isPlaying;
             var scenes = editing ? OpenScenes() : null;
+            var users = editing ? UsersWork() : null;
+            var openWork = editing ? TestBridge.Unsaved() : null;
             var outcome = new Outcome();
             var gate = new object();
             var over = false;
@@ -165,7 +186,7 @@ namespace CSUnityMCP
                 ended.Set();
             }
             if (editing)
-                Tidy(scenes, outcome);
+                Tidy(scenes, users, openWork, outcome);
             return outcome;
         }
 
@@ -227,7 +248,9 @@ namespace CSUnityMCP
             return EditorSceneManager.GetSceneManagerSetup();
         }
 
-        static void Tidy(SceneSetup[] before, Outcome outcome)
+        /// `users` and `openWork`: what was unsaved before the code ran, in total
+        /// and in open scenes and Prefab Mode only.
+        static void Tidy(SceneSetup[] before, List<string> users, string[] openWork, Outcome outcome)
         {
             if (EditorApplication.isPlayingOrWillChangePlaymode)
             {
@@ -235,7 +258,7 @@ namespace CSUnityMCP
                 outcome.notes.Add("The code tried to start the game. That was called off; use play_mode.");
             }
             var stage = PrefabStageUtility.GetCurrentPrefabStage();
-            if (stage != null && stage.scene.isDirty)
+            if (stage != null && stage.scene.isDirty && Array.IndexOf(openWork, stage.assetPath) < 0)
             {
                 var path = stage.assetPath;
                 stage.ClearDirtiness();
@@ -244,7 +267,14 @@ namespace CSUnityMCP
                 outcome.notes.Add($"NOT KEPT: changes to {path} in Prefab Mode that the code did not save.");
             }
             var unsaved = TestBridge.Unsaved();
-            if (unsaved.Length > 0 && before != null)
+            if (openWork.Length > 0)
+            {
+                // Loading anything again would lose the user's own work.
+                outcome.notes.Add("The user has unsaved work in " + string.Join(", ", openWork)
+                    + ", so nothing was loaded again. What the code changed in open scenes without saving is still there, unsaved: "
+                    + (unsaved.Length == 0 ? "nothing" : string.Join(", ", unsaved)) + ".");
+            }
+            else if (unsaved.Length > 0 && before != null)
             {
                 // Everything was saved before the code ran, within this same tick.
                 EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
@@ -254,7 +284,11 @@ namespace CSUnityMCP
             }
             else if (unsaved.Length > 0)
                 outcome.notes.Add("Unsaved in Unity now: " + string.Join(", ", unsaved) + ".");
-            var assets = DirtyAssets();
+            var dirty = DirtyAssets();
+            var gone = users.FindAll(u => !dirty.Contains(u) && Array.IndexOf(unsaved, u) < 0);
+            if (gone.Count > 0)
+                outcome.notes.Add("TELL THE USER: their unsaved work in " + Listed(gone) + " is not unsaved any more. The code saved it, or closed or reloaded it.");
+            var assets = dirty.FindAll(a => !users.Contains(a));
             SessionState.SetString(LeftKey, string.Join("\n", assets));
             if (assets.Count > 0)
                 outcome.notes.Add("Changed in Unity but NOT SAVED to disk: " + Listed(assets) + Kinds(assets)

@@ -225,6 +225,25 @@ struct PlayArgs {
 struct PictureArgs {
     /// Wait this long first, for loading or animations. At most 30.
     after_seconds: Option<f64>,
+    /// Several sizes of the Game view on one sheet, such as [[1206, 2622], [1536, 2048]], at most 8. Its own size is put back.
+    sizes: Option<Vec<[u32; 2]>>,
+    /// How something moves: this many pictures, 2 to 30, over `seconds`, on one sheet with the time of each. Needs a running game.
+    frames: Option<u32>,
+    /// For frames: over how long. Default 0.5, at most 10.
+    seconds: Option<f64>,
+    /// For frames: click this first, named as in ui_action, and begin right after it. In a game the user started,
+    /// use ui_action with ask_user once before.
+    click: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct OddArgs {
+    /// Prefab or scene: path, unique file name, or GUID.
+    asset: String,
+    /// Objects that should be alike: a name or the end of a path; * stands for any part of a name, as in *Btn/Label.
+    objects: String,
+    /// Only this component, by type or script name.
+    component: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -237,6 +256,9 @@ enum UiAct {
     Type,
     /// Scroll a list until the target is in view.
     Reveal,
+    /// Real position and size of a UI object and all in it, in canvas units and pixels, with anchors, and for
+    /// images the part without transparent border. Works outside Play Mode too. target is any object, not only clickable ones.
+    Measure,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -248,6 +270,10 @@ struct UiArgs {
     text: Option<String>,
     /// For click without target: [x, y] in pixels of the latest game_screenshot, from its top left.
     at: Option<[f64; 2]>,
+    /// For a running game that the user started themselves. Without this it is not touched.
+    /// false: only when the user clearly said that you may use their game. true: they are asked first.
+    /// Needed once; then it holds until that game ends. list never needs it.
+    ask_user: Option<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -260,6 +286,11 @@ struct CodeArgs {
     /// true: the user is asked first. false only if the code just reads, or does exactly what the user
     /// asked for or left to you. When you had to guess, or it goes beyond the request: true.
     ask_user: bool,
+    /// Without this, nothing runs while the user has unsaved work or plays a game they started. true: run beside it.
+    /// Only when the user agreed to that; when you are not sure, set ask_user=true as well, and the question tells them.
+    /// Beside unsaved work, code that saves, opens or closes scenes or calls AssetDatabase.SaveAssets needs ask_user=true,
+    /// because that saves or loses their work. AssetDatabase.SaveAssetIfDirty saves a single asset.
+    beside_user: Option<bool>,
     /// The code is stopped after this long. Default 30, at most 600.
     seconds: Option<u64>,
 }
@@ -401,6 +432,11 @@ impl Server {
         .await
     }
 
+    #[tool(description = "Find the odd one out: compares the stored values of similar objects in one prefab or scene, such as all labels of a menu, and lists those in which a few differ from most.", annotations(read_only_hint = true))]
+    async fn odd_values(&self, Parameters(a): Parameters<OddArgs>) -> Reply {
+        self.ask(move |ix| query::odd(ix, &a.asset, &a.objects, a.component.as_deref())).await
+    }
+
     #[tool(description = "Find objects in all prefabs and scenes by name, by component or script, or both.", annotations(read_only_hint = true))]
     async fn find_objects(&self, Parameters(a): Parameters<FindArgs>) -> Reply {
         self.ask(move |ix| query::find(ix, a.name.as_deref(), a.component.as_deref(), a.folder.as_deref(), &page(a.offset, a.limit, 40))).await
@@ -537,7 +573,7 @@ impl Server {
         let game = self.game.clone();
         let starting = matches!(a.action, PlayAction::Start);
         let theirs = match a.ask_user {
-            Some(_) if starting || matches!(a.action, PlayAction::Stop) => self.unity(game::users_own).await?,
+            Some(_) if starting || matches!(a.action, PlayAction::Stop) => self.unity(game::theirs).await?.game,
             _ => false,
         };
         if theirs && a.ask_user == Some(true) {
@@ -578,19 +614,33 @@ impl Server {
         Ok(said(done?))
     }
 
-    #[tool(description = "Look at Unity's Game view, with its UI. Outside Play Mode it shows the open scene.", annotations(read_only_hint = true))]
+    #[tool(description = "Look at Unity's Game view, with its UI: once, in several screen sizes, or as a series that shows how something moves. Outside Play Mode it shows the open scene. With click, the rules of ui_action apply.")]
     async fn game_screenshot(&self, Parameters(a): Parameters<PictureArgs>) -> Asked {
         tokio::time::sleep(Duration::from_secs_f64(a.after_seconds.unwrap_or(0.0).clamp(0.0, 30.0))).await;
-        let (text, bytes) = self.unity(game::picture).await?;
+        if a.sizes.is_some() && a.frames.is_some() {
+            return Err("Give sizes or frames, not both.".into());
+        }
+        if a.click.is_some() && a.frames.is_none() {
+            return Err("click belongs to frames. For one picture after a click, use ui_action first.".into());
+        }
+        let (text, bytes) = match (a.sizes, a.frames) {
+            (Some(s), _) => self.unity(move |root| game::sizes(root, &s)).await?,
+            (_, Some(n)) => self.unity(move |root| game::film(root, n, a.seconds.unwrap_or(0.5), a.click)).await?,
+            _ => self.unity(game::picture).await?,
+        };
         use base64::Engine;
         let data = base64::engine::general_purpose::STANDARD.encode(bytes);
         Ok(CallToolResult::success(vec![ContentBlock::text(text), ContentBlock::image(data, "image/jpeg")]).into())
     }
 
-    #[tool(description = "Use the running game's UI: list what can be clicked, click, type into a field, or scroll something into view. Only in a game started with play_mode. Never click something that buys, spends, sends, deletes or cannot be undone unless the user named that very action. A general request such as trying every button does not cover it: skip those, and ask the user about them at the end.")]
-    async fn ui_action(&self, Parameters(a): Parameters<UiArgs>) -> Reply {
+    #[tool(description = "Use the running game's UI: list what can be clicked, click, type into a field, scroll something into view, or measure objects. In a game the user started, only when they agree, see ask_user. Never click something that buys, spends, sends, deletes or cannot be undone unless the user named that very action. A general request such as trying every button does not cover it: skip those, and ask the user about them at the end.")]
+    async fn ui_action(&self, context: RequestContext<RoleServer>, RequestState(state): RequestState, InputResponses(replies): InputResponses, Parameters(a): Parameters<UiArgs>) -> Asked {
         let op = match a.action {
-            UiAct::List => return self.unity(move |root| game::elements(root, a.target.as_deref())).await,
+            UiAct::List => return Ok(said(self.unity(move |root| game::elements(root, a.target.as_deref())).await?)),
+            UiAct::Measure => {
+                let target = a.target.ok_or("measure needs a target, such as Panel/Icon.")?;
+                return Ok(said(self.unity(move |root| game::measure(root, &target)).await?));
+            }
             UiAct::Click => "click",
             UiAct::Type => "type",
             UiAct::Reveal => "reveal",
@@ -602,27 +652,51 @@ impl Server {
             return Err("type needs text.".into());
         }
         let at = a.at.filter(|_| a.target.is_none()).map(|[x, y]| (x, y));
-        self.unity(move |root| game::act(root, op, a.target, a.text, at)).await
+        if a.ask_user == Some(true) {
+            let now = self.unity(game::theirs).await?;
+            if now.game && !now.shared {
+                let question = "Use the game you are playing in Unity? The AI would click and type in it until that game ends.".to_string();
+                if let Some(ask) = self.approved(Asker { context, state, replies }, "use the user's game".into(), question).await? {
+                    return Ok(ask.into());
+                }
+            }
+        }
+        let theirs = a.ask_user.is_some();
+        Ok(said(self.unity(move |root| game::act(root, op, a.target, a.text, at, theirs)).await?))
     }
 
-    #[tool(description = "Run C# inside the Unity editor, for what no other tool here does: look something up, create or change objects and assets, or inspect and drive the running game started with play_mode. Prefer the other tools where they fit. Opens Unity minimised if the project is closed. Refused while the user has unsaved work or runs the game. The code can do anything on this computer, and change_undo puts back only files in Assets: keep to the project, never delete files, use the network or show dialogs unless the user asked for that. Scene changes are kept only if the code saves them (EditorSceneManager.SaveOpenScenes), assets with AssetDatabase.SaveAssets. Tells which project files changed.")]
+    #[tool(description = "Run C# inside the Unity editor, for what no other tool here does: look something up, create or change objects and assets, or inspect and drive the running game started with play_mode. Prefer the other tools where they fit. Opens Unity minimised if the project is closed. While the user has unsaved work or plays a game they started, it needs beside_user. The code can do anything on this computer, and change_undo puts back only files in Assets: keep to the project, never delete files, use the network or show dialogs unless the user asked for that. Scene changes are kept only if the code saves them (EditorSceneManager.SaveOpenScenes), assets with AssetDatabase.SaveAssets. Tells which project files changed.")]
     async fn run_csharp(&self, context: RequestContext<RoleServer>, RequestState(state): RequestState, InputResponses(replies): InputResponses, Parameters(a): Parameters<CodeArgs>) -> Asked {
         if a.code.trim().is_empty() {
             return Err("There is no code to run.".into());
+        }
+        let beside = a.beside_user.unwrap_or(false);
+        let now = if beside { self.unity(game::theirs).await? } else { game::Theirs::default() };
+        let risky = if now.unsaved.is_empty() { vec![] } else { code::endangers(&a.code) };
+        if !risky.is_empty() && !a.ask_user {
+            return Err(format!("The user has unsaved work in {}, and this code calls {}, which can save or lose it. The code was not run. Leave those calls out (AssetDatabase.SaveAssetIfDirty saves a single asset), or set ask_user=true so that the user decides.", now.unsaved, risky.join(", ")));
         }
         if a.ask_user {
             let flat = |s: &str, n: usize| {
                 let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
                 if s.chars().count() > n { s.chars().take(n).collect::<String>() + "..." } else { s }
             };
-            let question = format!("Run C# code in Unity? {}\nThe code, {} lines: {}", flat(&a.purpose, 160), a.code.trim().lines().count(), flat(&a.code, 400));
+            let mut near = String::new();
+            if now.game {
+                near.push_str(" It runs in the game you are playing.");
+            }
+            if !now.unsaved.is_empty() {
+                let what = if risky.is_empty() { "You have unsaved work, which stays as it is" } else { "THIS CAN SAVE OR LOSE your unsaved work" };
+                near.push_str(&format!(" {what}: {}.", flat(&now.unsaved, 160)));
+            }
+            let question = format!("Run C# code in Unity? {}{near}\nThe code, {} lines: {}", flat(&a.purpose, 160), a.code.trim().lines().count(), flat(&a.code, 400));
             if let Some(ask) = self.approved(Asker { context, state, replies }, format!("run {}", a.code), question).await? {
                 return Ok(ask.into());
             }
         }
         let (game, root, editor) = (self.game.clone(), self.root.clone(), self.editor().await?);
         let seconds = a.seconds.unwrap_or(30).clamp(1, 600);
-        let job = self.jobs.start("C# code", move |j| code::run(j, &game, &root, editor, &a.code, seconds))?;
+        let job = self.jobs.start("C# code", move |j| code::run(j, &game, &root, editor, &a.code, seconds, beside))?;
         Ok(said(Self::wait(job, 45).await?))
     }
 

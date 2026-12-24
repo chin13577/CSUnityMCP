@@ -50,6 +50,12 @@
   ไม่ถูกเขียนและธงไม่หาย และ `IsNativeAsset` ของ prefab เป็นเท็จ ทั้งที่ Unity save ได้
 - import settings ที่ `SetDirty` ค้างไว้ `SaveAssets` ไม่เขียนลง `.meta` และธงไม่หาย
 - ฟอนต์ TextMeshPro แบบ dynamic: แค่มีข้อความที่มีตัวอักษรใหม่แสดง ทั้งตอนเล่นและในฉากที่เปิด Unity ก็ติดธง dirty ให้รูปตัวอักษร (`Texture2D` ในไฟล์ฟอนต์) โดยไม่ติดที่ตัวฟอนต์
+- `EditorSceneManager.SaveScene` แม้สั่งแค่เก็บสำเนา ก็ save asset ที่ค้างอยู่ทั้งหมดด้วย จึงไม่ใช้ทำสำเนา
+- `PlayModeWindow.SetCustomRenderingResolution` เพิ่มขนาดลงเมนูของ Game view และเขียนลงดิสก์ทันที ซึ่งทุกโปรเจกต์ใช้ร่วมกัน ถ้าชื่อซ้ำจะแก้รายการเดิม
+  การลบแค่ในหน่วยความจำจึงไม่พอ ต้องสั่ง `SaveToHDD` ด้วย (ทดลองแล้วรายการค้างจริง)
+- นอก Play Mode `Screen.width/height` ไม่ใช่ขนาดของ Game view จึงใช้ `Handles.GetMainGameViewSize`
+- `Sprite.textureRect` เป็นเศษพิกเซลได้
+- ระหว่าง Play เขียนและ import prefab, material และ `.asset` ใหม่ได้ ค่าใหม่ใช้ได้ทันทีและยังอยู่หลังหยุดเกม
 
 ไม่ได้เทียบ: ParticleSystem, ไฟล์ `.asset`, prefab ของ asset สำเร็จรูป, และช่องที่มีเพียงฝั่งเดียว
 เช่นช่องที่เพิ่มใน script แล้วแต่ยังไม่เคย save ลงไฟล์ ซึ่ง MCP ไม่แสดง

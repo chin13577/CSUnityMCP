@@ -19,12 +19,14 @@ namespace CSUnityMCP
         [Serializable] class Ask
         {
             public string id, op, scene, target, text;
-            /// The user agreed to stop a game they started.
+            /// The user agreed: to stop a game they started, to have it used, or to
+            /// have code run beside their unsaved work.
             public bool theirs;
             /// A new game is to be started after this one.
             public bool again;
             public bool at;
             public float x, y, seconds;
+            public int count;
             public long timeMs;
         }
 
@@ -36,7 +38,9 @@ namespace CSUnityMCP
         [Serializable] class Answer
         {
             public string id, status, message, scene;
-            public bool playing, paused, ours, launched;
+            public bool playing, paused, ours, shared, launched;
+            /// What the user has not saved, in words.
+            public string unsaved = "";
             public int width, height, lastLog;
             public float gameSeconds;
             public List<Element> elements = new List<Element>();
@@ -49,6 +53,7 @@ namespace CSUnityMCP
         const string StepKey = "CSUnityMCP.AskStep";
         const string SinceKey = "CSUnityMCP.AskSince";
         const string OursKey = "CSUnityMCP.OurGame";
+        const string SharedKey = "CSUnityMCP.SharedGame";
         const string StartSceneKey = "CSUnityMCP.StartSceneBefore";
         const string BackgroundKey = "CSUnityMCP.BackgroundBefore";
         const string ServedKey = "CSUnityMCP.Served";
@@ -74,6 +79,8 @@ namespace CSUnityMCP
             : " The user started it: if they agree, play_mode stop with ask_user ends it.";
 
         static bool Ours => SessionState.GetBool(OursKey, false);
+        /// The user started this game and agreed to have it used, until it ends.
+        static bool Shared => SessionState.GetBool(SharedKey, false);
         static bool Playing => EditorApplication.isPlayingOrWillChangePlaymode;
         static bool Busy => EditorApplication.isCompiling || EditorApplication.isUpdating;
         static Ask Current => JsonUtility.FromJson<Ask>(SessionState.GetString(AskKey, "{}"));
@@ -91,14 +98,10 @@ namespace CSUnityMCP
 
         static void Changed(PlayModeStateChange change)
         {
-            if (!Ours)
+            if (!Ours && !Shared)
                 return;
             if (change == PlayModeStateChange.EnteredPlayMode)
-            {
-                // Without this the game stands still while Unity is in the background.
-                SessionState.SetBool(BackgroundKey, Application.runInBackground);
-                Application.runInBackground = true;
-            }
+                KeepRunning();
             else if (change == PlayModeStateChange.ExitingPlayMode)
             {
                 Application.runInBackground = SessionState.GetBool(BackgroundKey, true);
@@ -106,8 +109,16 @@ namespace CSUnityMCP
             else if (change == PlayModeStateChange.EnteredEditMode)
             {
                 SessionState.SetBool(OursKey, false);
+                SessionState.SetBool(SharedKey, false);
                 RestoreStartScene();
             }
+        }
+
+        /// Without this the game stands still while Unity is in the background.
+        static void KeepRunning()
+        {
+            SessionState.SetBool(BackgroundKey, Application.runInBackground);
+            Application.runInBackground = true;
         }
 
         static void RestoreStartScene()
@@ -167,9 +178,16 @@ namespace CSUnityMCP
             var owner = ask.id.Split('-')[0];
             if (Array.IndexOf(owners.Split(','), owner) < 0)
                 SessionState.SetString(OwnersKey, owners + "," + owner);
+            if (ask.theirs && ask.op != "stop" && EditorApplication.isPlaying && !Ours && !Shared)
+            {
+                SessionState.SetBool(SharedKey, true);
+                KeepRunning();
+            }
             switch (ask.op)
             {
-                case "status": Reply("done", ""); break;
+                case "status":
+                    Reply("done", "", null, 0, 0, a => a.unsaved = CodeRunner.UnsavedByUser());
+                    break;
                 case "play": StartPlay(); break;
                 case "stop": StopPlay(); break;
                 case "resume":
@@ -183,9 +201,31 @@ namespace CSUnityMCP
                     ScreenCapture.CaptureScreenshot(ShotFile);
                     Step = "shot";
                     break;
+                case "sizes":
+                    var cannot = Pictures.StartSizes(ask.text);
+                    if (cannot != null)
+                        Reply("refused", cannot);
+                    else
+                        Step = "sizes";
+                    break;
+                case "film":
+                    if (string.IsNullOrEmpty(ask.target) ? !Running() : NotOurs())
+                        return;
+                    cannot = EditorApplication.isPaused ? "The game is paused, so nothing moves." : Pictures.StartFilm(ask.count, ask.seconds,
+                        string.IsNullOrEmpty(ask.target) ? (Func<string>)null : () => Use(new Ask { op = "click", target = ask.target }));
+                    if (cannot != null)
+                        Reply("refused", cannot);
+                    else
+                        Step = "film";
+                    break;
+                case "measure":
+                    var measured = Pictures.Measure(ask.target, PathOf, out cannot);
+                    Reply(cannot == null ? "done" : "refused", cannot ?? "", null, 0, 0, a => a.text = measured);
+                    break;
                 case "quit": Quit(); break;
                 case "ui":
-                    if (NotOurs())
+                    // Only looks, so any game will do.
+                    if (!Running())
                         return;
                     if (EditorApplication.isPaused)
                         Reply("refused", "The game is paused, so its UI does not react.");
@@ -205,7 +245,7 @@ namespace CSUnityMCP
                     Reply(refusal == null ? "done" : "refused", refusal ?? "");
                     break;
                 case "code prepare":
-                    var obstacle = CodeRunner.Obstacle(Ours);
+                    var obstacle = CodeRunner.Obstacle(Ours || Shared, beside: ask.theirs);
                     if (obstacle != null)
                         Reply("refused", obstacle);
                     else
@@ -217,7 +257,7 @@ namespace CSUnityMCP
                     }
                     break;
                 case "code run":
-                    obstacle = CodeRunner.Obstacle(Ours);
+                    obstacle = CodeRunner.Obstacle(Ours || Shared, beside: ask.theirs);
                     if (obstacle != null)
                     {
                         Reply("refused", obstacle);
@@ -261,6 +301,25 @@ namespace CSUnityMCP
                     // Only seen when scripts were reloaded while the code ran.
                     Reply("refused", "Unity reloaded its scripts before the code had answered. Check what it did before running it again.");
                     break;
+                case "sizes":
+                    string problem;
+                    var done = true;
+                    try
+                    {
+                        done = Pictures.Sizes(out problem);
+                    }
+                    finally
+                    {
+                        if (done)
+                            Pictures.PutSizeBack();
+                    }
+                    if (done)
+                        ReplyPictures(problem);
+                    break;
+                case "film":
+                    if (Pictures.FilmDone(Current.seconds, out problem))
+                        ReplyPictures(problem);
+                    break;
                 case "enter":
                     if (EditorApplication.isPlaying && (EditorApplication.isPaused || Time.frameCount > 5 && Waited > 1))
                         Reply("done", "");
@@ -298,14 +357,33 @@ namespace CSUnityMCP
             }
         }
 
+        static void ReplyPictures(string problem)
+        {
+            var files = Pictures.Finish(out var count);
+            // Positions on a sheet mean nothing to a click.
+            SessionState.EraseVector3(ShotKey);
+            Reply(problem == null ? "done" : "refused", problem ?? "", null, 0, 0, a =>
+            {
+                a.text = count.ToString();
+                a.notes = files;
+            });
+        }
+
         // ---- Play Mode
 
-        static bool NotOurs()
+        static bool Running()
         {
             if (!EditorApplication.isPlaying)
                 Reply("refused", "The game is not running. Start it with play_mode first.");
-            else if (!Ours)
-                Reply("refused", "This game was left alone. Pictures and console messages are still available." + HowToStop);
+            return EditorApplication.isPlaying;
+        }
+
+        static bool NotOurs()
+        {
+            if (!Running())
+                return true;
+            if (!Ours && !Shared)
+                Reply("refused", "The user started this game, so it was left alone. If they agree, the same call with ask_user uses it. Pictures, console messages and the list of its UI are available without that.");
             else
                 return false;
             return true;
@@ -749,7 +827,7 @@ namespace CSUnityMCP
             var answer = new Answer
             {
                 id = Current.id, status = status, message = message, scene = string.Join(", ", scenes),
-                playing = EditorApplication.isPlaying, paused = EditorApplication.isPaused, ours = Ours,
+                playing = EditorApplication.isPlaying, paused = EditorApplication.isPaused, ours = Ours, shared = Shared,
                 launched = Launcher() != 0 && !Adopted, lastLog = ConsoleRecorder.Last,
                 gameSeconds = EditorApplication.isPlaying ? Time.realtimeSinceStartup : 0,
                 width = width, height = height, elements = elements ?? new List<Element>(),

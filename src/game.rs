@@ -20,6 +20,11 @@ pub struct Answer {
     pub playing: bool,
     pub paused: bool,
     pub ours: bool,
+    /// The user started it and agreed to have it used.
+    #[serde(default)]
+    pub shared: bool,
+    #[serde(default)]
+    pub unsaved: String,
     pub launched: bool,
     pub width: u32,
     pub height: u32,
@@ -52,7 +57,7 @@ impl Answer {
             "The game is {}{}, started by {}, {:.0} s ago. Scenes: {}",
             if self.paused { "PAUSED" } else { "running" },
             if self.paused { " (Error Pause in Unity's console does this; play_mode resume continues)" } else { "" },
-            if self.ours { "csunitymcp" } else { "the user" },
+            if self.ours { "csunitymcp" } else if self.shared { "the user, who agreed to have it used" } else { "the user" },
             self.game_seconds,
             self.scene
         )
@@ -150,11 +155,20 @@ impl Game {
     }
 }
 
-/// Whether a game is running that the user started.
-pub fn users_own(root: &Path) -> Result<bool, String> {
+/// What of the user's is open in Unity.
+#[derive(Default)]
+pub struct Theirs {
+    /// A game that they started is running.
+    pub game: bool,
+    /// They agreed before to have that game used.
+    pub shared: bool,
+    pub unsaved: String,
+}
+
+pub fn theirs(root: &Path) -> Result<Theirs, String> {
     match unity::state(root)? {
-        State::Closed => Ok(false),
-        _ => ask(root, json!({"op": "status"}), SHORT, None).map(|a| a.playing && !a.ours),
+        State::Closed => Ok(Theirs::default()),
+        _ => ask(root, json!({"op": "status"}), SHORT, None).map(|a| Theirs { game: a.playing && !a.ours, shared: a.shared, unsaved: a.unsaved }),
     }
 }
 
@@ -177,6 +191,41 @@ pub fn picture(root: &Path) -> Result<(String, Vec<u8>), String> {
     Ok((format!("Game view, {}x{} pixels. {}", a.width, a.height, a.describe()), bytes))
 }
 
+/// Checks and writes down sizes as the add-on takes them.
+fn size_list(sizes: &[[u32; 2]]) -> Result<String, String> {
+    if sizes.is_empty() || sizes.len() > 8 || sizes.iter().flatten().any(|s| !(64..=8192).contains(s)) {
+        return Err("sizes takes 1 to 8 pairs of width and height, each from 64 to 8192.".into());
+    }
+    Ok(sizes.iter().map(|[w, h]| format!("{w}x{h}")).collect::<Vec<_>>().join(","))
+}
+
+fn sheet(root: &Path) -> Result<Vec<u8>, String> {
+    std::fs::read(Bridge::new(root).dir.join("pictures/sheet.jpg")).map_err(|e| format!("cannot read the picture: {e}"))
+}
+
+/// The Game view in several sizes, on one sheet.
+pub fn sizes(root: &Path, sizes: &[[u32; 2]]) -> Result<(String, Vec<u8>), String> {
+    let list = size_list(sizes)?;
+    let a = ask(root, json!({"op": "sizes", "text": list}), Duration::from_secs(20 + 12 * sizes.len() as u64), None)?;
+    Ok((format!("Game view in {} sizes; its own size was put back. In full size until the next such call:\n  {}\n{}", a.text, a.notes.join("\n  "), a.describe()), sheet(root)?))
+}
+
+/// Pictures over some time, on one sheet, from right after a click if one is given.
+pub fn film(root: &Path, frames: u32, seconds: f64, click: Option<String>) -> Result<(String, Vec<u8>), String> {
+    let (frames, seconds) = (frames.clamp(2, 30), seconds.clamp(0.05, 10.0));
+    let what = click.as_ref().map_or(String::new(), |c| format!(" right after a click on {c}"));
+    let body = json!({"op": "film", "count": frames, "seconds": seconds, "target": click.unwrap_or_default()});
+    let a = ask(root, body, Duration::from_secs(seconds as u64 + 30), None)
+        .map_err(|e| e.replace("the same call with ask_user uses it", "ui_action with ask_user=true uses it, and this call works after that"))?;
+    let few = if a.text == frames.to_string() { "" } else { " The game drew too slowly for all of them." };
+    Ok((format!("{} of {frames} pictures over {seconds} s{what}, each with its real time.{few}\n{}", a.text, a.describe()), sheet(root)?))
+}
+
+/// Real sizes of a UI object and what is in it.
+pub fn measure(root: &Path, target: &str) -> Result<String, String> {
+    ask(root, json!({"op": "measure", "target": target}), SHORT, None).map(|a| a.text)
+}
+
 pub fn elements(root: &Path, contains: Option<&str>) -> Result<String, String> {
     let a = ask(root, json!({"op": "ui"}), SHORT, None)?;
     let want = contains.unwrap_or("").to_lowercase();
@@ -196,11 +245,11 @@ pub fn elements(root: &Path, contains: Option<&str>) -> Result<String, String> {
     Ok(out)
 }
 
-pub fn act(root: &Path, op: &str, target: Option<String>, text: Option<String>, at: Option<(f64, f64)>) -> Result<String, String> {
+pub fn act(root: &Path, op: &str, target: Option<String>, text: Option<String>, at: Option<(f64, f64)>, theirs: bool) -> Result<String, String> {
     let from = last_log(root);
     let (x, y) = at.unwrap_or_default();
     let name = target.clone().unwrap_or(format!("position {x:.0}, {y:.0}"));
-    ask(root, json!({"op": op, "target": target.unwrap_or_default(), "text": text.unwrap_or_default(), "at": at.is_some(), "x": x, "y": y}), SHORT, None)?;
+    ask(root, json!({"op": op, "target": target.unwrap_or_default(), "text": text.unwrap_or_default(), "at": at.is_some(), "x": x, "y": y, "theirs": theirs}), SHORT, None)?;
     // Give the game a moment to react, so errors it causes are reported here.
     std::thread::sleep(Duration::from_millis(900));
     let after = status(root).unwrap_or_else(|e| e);
@@ -513,6 +562,12 @@ mod tests {
         let mut out = String::new();
         show(&[l(1, "a", stack), l(2, "b", "  at X.Y () in C:\\g\\Assets\\X.cs:7 "), l(3, "a", stack)], 9, false, &mut out);
         assert_eq!(out, "ERROR: b  (x2)  at Assets/X.cs:7\nERROR: a  (x4)  at Assets/Script/My Shop/Shop.cs:42\n");
+    }
+
+    #[test]
+    fn sizes_are_checked() {
+        assert_eq!(size_list(&[[1206, 2622], [64, 8192]]).unwrap(), "1206x2622,64x8192");
+        assert!(size_list(&[]).is_err() && size_list(&[[0, 100]]).is_err() && size_list(&[[100, 100]; 9]).is_err());
     }
 
     #[test]

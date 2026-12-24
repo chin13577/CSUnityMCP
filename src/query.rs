@@ -284,6 +284,27 @@ impl Printer<'_> {
         }
     }
 
+    /// Every value that fits on a line, with its field. The parts of one, such
+    /// as x and y, follow it with the length of its name; others have 0.
+    fn leaves(&mut self, n: &Node, at: String, out: &mut Vec<(String, String, usize)>) {
+        if !at.is_empty() && let Some(t) = self.inline(n) {
+            if let (Node::Map(m), None) = (n, n.as_ref()) {
+                out.extend(m.iter().filter_map(|(k, v)| Some((format!("{at}.{k}"), v.text()?.to_string(), at.len()))));
+            }
+            out.push((at, t, 0));
+            return;
+        }
+        match n {
+            Node::Map(m) => {
+                for (k, v) in m.iter().filter(|(k, _)| !at.is_empty() || !HIDDEN.contains(&k.as_str()) && k != "m_Name") {
+                    self.leaves(v, if at.is_empty() { k.clone() } else { format!("{at}.{k}") }, out);
+                }
+            }
+            Node::Seq(v) => v.iter().enumerate().for_each(|(i, v)| self.leaves(v, format!("{at}[{i}]"), out)),
+            Node::Scalar(_) => {}
+        }
+    }
+
     fn print(&mut self, n: &Node, at: &str, indent: usize, changed: &[String], out: &mut String) {
         let pad = "  ".repeat(indent);
         let mark = |p: &str| {
@@ -457,6 +478,113 @@ pub fn values(index: &Index, asset: &str, object: Option<&str>, component: Optio
         out.push_str("* changed by this file compared with its source prefab\n");
     }
     notes(&l, &mut out);
+    Ok(out)
+}
+
+/// Whether a path ends in this pattern, in which * stands for any part of a name.
+fn fits_name(path: &str, pattern: &str) -> bool {
+    let want: Vec<String> = pattern.trim_matches('/').split('/').map(|p| regex::escape(p).replace("\\*", "[^/]*")).collect();
+    regex::Regex::new(&format!("(?i)(^|/){}$", want.join("/"))).is_ok_and(|r| r.is_match(path))
+}
+
+/// Values of similar objects in which a few differ from most of the others.
+pub fn odd(index: &Index, asset: &str, objects: &str, component: Option<&str>) -> Answer {
+    let path = resolve_readable(index, asset)?;
+    if !holds_objects(&path) {
+        return Err(format!("{path} is not a prefab or scene."));
+    }
+    let l = Loader::new(index).load(&path)?;
+    let paths = l.paths();
+    let mut group: Vec<(i64, &String)> = paths.iter().filter(|(_, p)| fits_name(p, objects)).map(|(i, p)| (*i, p)).collect();
+    group.sort_by(|a, b| a.1.cmp(b.1).then(a.0.cmp(&b.0)));
+    if group.len() < 3 {
+        let have = if group.is_empty() { String::new() } else { format!(": {}", group.iter().map(|g| g.1.as_str()).collect::<Vec<_>>().join(", ")) };
+        return Err(format!("{} objects in {path} fit \"{objects}\"{have}. At least 3 are needed to tell which one is odd. * stands for any part of a name, as in *Btn/Label.", group.len()));
+    }
+    let mut p = Printer { index, l: &l, paths: paths.clone(), items: usize::MAX, sprites: HashMap::new() };
+    // Component and field, then the value of each object that has it.
+    let mut all: BTreeMap<(String, String), Vec<(usize, String)>> = BTreeMap::new();
+    let mut part_of: HashMap<(String, String), usize> = HashMap::new();
+    for (n, (id, own)) in group.iter().enumerate() {
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        let parts: Vec<&Object> = l.object(*id).into_iter().chain(l.comps(*id)).collect();
+        for o in parts {
+            let kind = type_name(index, o);
+            let nth = seen.entry(kind.clone()).or_default();
+            *nth += 1;
+            if component.is_some_and(|c| !kind.eq_ignore_ascii_case(c) && !o.kind.eq_ignore_ascii_case(c)) {
+                continue;
+            }
+            let kind = if *nth > 1 { format!("{kind}#{nth}") } else { kind };
+            all.entry((kind.clone(), String::new())).or_default().push((n, "there".into()));
+            let mut leaves = vec![];
+            p.leaves(&o.data, String::new(), &mut leaves);
+            for (field, value, whole) in leaves {
+                if whole > 0 {
+                    part_of.insert((kind.clone(), field.clone()), whole);
+                }
+                // Each object refers to itself and its own children by another path.
+                all.entry((kind.clone(), field)).or_default().push((n, value.replace(&format!("-> {own}"), "-> (itself)")));
+            }
+        }
+    }
+    let mut out = format!("{} objects in {path} fit \"{objects}\".\n", group.len());
+    let (mut found, mut mixed) = (0, vec![]);
+    let has_parts: HashSet<(&str, &str)> = part_of.iter().map(|((k, f), n)| (k.as_str(), &f[..*n])).collect();
+    // Values without a majority as a whole; only then are their parts of interest.
+    let mut split: HashSet<(&str, &str)> = HashSet::new();
+    let missing = |all: &BTreeMap<_, Vec<(usize, String)>>, kind: &str| {
+        let has = all.get(&(kind.to_string(), String::new())).map_or(0, Vec::len);
+        has * 2 <= group.len()
+    };
+    for ((kind, field), values) in &all {
+        if !field.is_empty() && missing(&all, kind) {
+            continue;
+        }
+        if part_of.get(&(kind.clone(), field.clone())).is_some_and(|n| !split.contains(&(kind.as_str(), &field[..*n]))) {
+            continue;
+        }
+        let mut full: Vec<&str> = vec!["(none)"; group.len()];
+        for (n, v) in values {
+            full[*n] = v;
+        }
+        // What a missing component would have held is no news.
+        let holders: HashSet<usize> = all[&(kind.clone(), String::new())].iter().map(|v| v.0).collect();
+        let at: Vec<usize> = (0..group.len()).filter(|n| field.is_empty() || holders.contains(n)).collect();
+        let mut count: BTreeMap<&str, usize> = BTreeMap::new();
+        at.iter().for_each(|n| *count.entry(full[*n]).or_default() += 1);
+        let Some((most, times)) = count.iter().max_by_key(|c| c.1).filter(|_| count.len() > 1) else { continue };
+        let name = if field.is_empty() { kind.clone() } else { format!("{kind}.{field}") };
+        if times * 2 <= at.len() {
+            if has_parts.contains(&(kind.as_str(), field.as_str())) {
+                split.insert((kind, field));
+            } else {
+                mixed.push(name);
+            }
+            continue;
+        }
+        found += 1;
+        if found > 60 {
+            continue;
+        }
+        let short = |v: &str| if v.chars().count() > 120 { format!("{}...", v.chars().take(120).collect::<String>()) } else { v.to_string() };
+        let _ = writeln!(out, "{name}: {} in {times}, but", short(most));
+        for n in at.iter().filter(|n| full[**n] != *most).take(12) {
+            let _ = writeln!(out, "  {} in {} (&{})", short(full[*n]), group[*n].1, group[*n].0);
+        }
+        let others = at.len() - times;
+        if others > 12 {
+            let _ = writeln!(out, "  ... and {} more", others - 12);
+        }
+    }
+    if found == 0 {
+        out.push_str("No value differs in only a few of them.\n");
+    } else if found > 60 {
+        let _ = writeln!(out, "... {} more fields; name one component", found - 60);
+    }
+    if !mixed.is_empty() {
+        let _ = writeln!(out, "Without a common value, so not compared: {}{}", mixed.iter().take(20).cloned().collect::<Vec<_>>().join(", "), if mixed.len() > 20 { format!(" and {} more", mixed.len() - 20) } else { String::new() });
+    }
     Ok(out)
 }
 
@@ -837,4 +965,33 @@ pub fn broken(index: &Index, folder: Option<&str>, kind: Option<&str>, page: &Pa
     }
     unread_note(index, folder, |_| true, &mut out);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn odd_one_out() {
+        let dir = std::env::temp_dir().join(format!("csum-odd-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Assets")).unwrap();
+        let mut s = String::from("%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n");
+        for i in 1..=4 {
+            let (id, volume) = (i * 10, if i == 3 { "0.5" } else { "1" });
+            let _ = writeln!(s, "--- !u!1 &{id}\nGameObject:\n  m_Component:\n  - component: {{fileID: {}}}\n  - component: {{fileID: {}}}\n  m_Name: Row{i}\n  m_IsActive: 1", id + 1, id + 2);
+            let _ = writeln!(s, "--- !u!4 &{}\nTransform:\n  m_GameObject: {{fileID: {id}}}\n  m_RootOrder: {i}\n  m_LocalPosition: {{x: {i}, y: {}, z: 0}}\n  m_Children: []\n  m_Father: {{fileID: 0}}", id + 1, if i == 2 { 7 } else { 5 });
+            let _ = writeln!(s, "--- !u!82 &{}\nAudioSource:\n  m_GameObject: {{fileID: {id}}}\n  m_Volume: {volume}\n  Loop: 0", id + 2);
+        }
+        std::fs::write(dir.join("Assets/s.unity"), s).unwrap();
+        std::fs::write(dir.join("Assets/s.unity.meta"), "fileFormatVersion: 2\nguid: 000000000000000000000000000000aa\n").unwrap();
+        let mut index = Index::new(dir.clone());
+        index.refresh();
+        let out = odd(&index, "Assets/s.unity", "row*", None).unwrap();
+        assert!(out.contains("AudioSource.m_Volume: 1 in 3, but\n  0.5 in Row3 (&30)"), "{out}");
+        assert!(!out.contains("Loop") && out.contains("not compared: Transform.m_LocalPosition.x, Transform.m_RootOrder"), "{out}");
+        assert!(out.contains("Transform.m_LocalPosition.y: 5 in 3, but\n  7 in Row2") && !out.contains("Position.z"), "{out}");
+        assert!(odd(&index, "Assets/s.unity", "Row1", None).unwrap_err().contains("At least 3"));
+        assert!(fits_name("A/OkBtn/Label", "*Btn/Label") && !fits_name("A/OkBtn/x/Label", "*Btn/Label") && !fits_name("A/Label2", "Label"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

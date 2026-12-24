@@ -10,7 +10,7 @@ You need Windows, Unity 6 (tested with 6000.5), [git](https://git-scm.com/downlo
 
 1. Add this line to `dependencies` in `Packages/manifest.json`, then switch to Unity and let it load the package:
    ```json
-   "com.csunitymcp.testbridge": "https://github.com/chin13577/CSUnityMCP.git?path=/unity/com.csunitymcp.testbridge#v0.4.3",
+   "com.csunitymcp.testbridge": "https://github.com/chin13577/CSUnityMCP.git?path=/unity/com.csunitymcp.testbridge#v0.5.0",
    ```
 2. In Unity, open `Window > CSUnityMCP` and click **Install server**.
 3. Click **Copy MCP settings for this project** and paste the result into `.mcp.json` in the project folder.
@@ -43,14 +43,15 @@ Remove `csunitymcp` from `.mcp.json`, remove the `com.csunitymcp.testbridge` lin
 | `find_objects` | Finds objects by name, component or script |
 | `asset_links` | Shows where an asset is used, or what it uses |
 | `broken_links` | Finds broken references |
+| `odd_values` | Compares similar objects in a prefab or scene and lists values in which a few differ from most |
 | `compile_check` | Checks that the code compiles, using dotnet |
 | `run_tests` | Runs EditMode and PlayMode tests, and reports files that were added, deleted or written meanwhile (it does not restore them) |
 | `change_preview` | Prepares a change to values in a prefab, scene, material or `.asset` and shows the lines that would change. Writes nothing |
 | `change_apply` | Writes a prepared change |
 | `change_undo` | Restores files changed by `change_apply` or `run_csharp` |
 | `play_mode` | Starts or stops the game. Opens Unity minimised if the project is closed |
-| `game_screenshot` | Takes a picture of the Game view, including the UI |
-| `ui_action` | Lists what can be pressed, clicks buttons, types into fields, scrolls lists |
+| `game_screenshot` | Takes a picture of the Game view, including the UI. Also in several screen sizes at once (`sizes`), or as a series that shows an animation (`frames`), on one sheet |
+| `ui_action` | Lists what can be pressed, clicks buttons, types into fields, scrolls lists, measures the real size of UI objects |
 | `console_log` | Reads Console errors and messages with file and line, even after Unity was closed |
 | `run_csharp` | Runs C# code in the Unity Editor, for work the other tools cannot do |
 | `job_status`, `job_cancel` | Shows or cancels a compile, a test run, starting the game, or C# code that has not started yet |
@@ -59,14 +60,14 @@ Remove `csunitymcp` from `.mcp.json`, remove the `com.csunitymcp.testbridge` lin
 - Numbers, text, on/off, enums (as a number) and references can be changed. The rest of the file stays the same, byte for byte.
 - Changes to objects inside a nested prefab are stored as overrides in the edited file. The source prefab is not touched.
 - The AI decides whether to ask you before writing (`ask_user`). It does not ask when you gave a clear instruction or left the work to it. It asks when it has to guess or would go beyond what you asked for.
-- Nothing is written if the file changed after the preview, if Unity is in Play Mode, or if that file has unsaved work in Unity.
+- Nothing is written if the file changed after the preview, or if that file has unsaved work in Unity. Scenes cannot be written in Play Mode; other files can.
 - If Unity is open, it reloads the file. Ctrl+Z in Unity cannot undo the change; use `change_undo`. It keeps the last 200 changes, up to 50 MB per project.
 - This tool cannot do the following; use `run_csharp` instead: add or remove objects, components and list items, set fields that were never saved to the file,
   change integer lists that come from a nested prefab, or set empty reference fields of unknown type.
 
 ## Playing the game
 - The game connects to the server and uses the account that the project is set up with. Use a test account.
-- It does not start while there is unsaved work. It never presses buttons in a game that you started, and stops that game only if you clearly said so or agree when asked (`ask_user`). Stopping loses what is going on in that game.
+- It does not start while there is unsaved work. It uses or stops a game that you started only if you clearly said so or agree when asked (`ask_user`). Permission to use it holds until that game ends. Stopping loses what is going on in it.
 - The game keeps running while Unity is in the background or minimised, and your mouse is not used.
 - A Unity editor that the server opened closes when the session ends, unless you have started using its window or it has unsaved work.
 - Only things that receive uGUI events can be pressed. Dragging, holding, the keyboard and UI Toolkit are not supported yet.
@@ -76,7 +77,8 @@ Remove `csunitymcp` from `.mcp.json`, remove the `com.csunitymcp.testbridge` lin
 - `change_undo` can restore files in `Assets` that the code changed, created, deleted or moved. It restores all of them or none.
   - It cannot restore files outside `Assets`, changes made while the game is running, anything beyond 50 MB, or existing files that git does not have (projects without git, or files in `.gitignore`). For files in `Assets`, the result says so.
 - The AI decides whether to ask before running code (`ask_user`). To be asked every time, do not permanently allow `run_csharp` in Claude Code.
-- It does not run while there is unsaved work or while you are playing the game yourself.
+- While there is unsaved work or you are playing the game yourself, it runs only if you agree (`beside_user`). Code that could save or lose your unsaved work, such as `SaveAssets` or opening another scene, always asks you first.
+  Only direct calls to such functions are recognised.
 - It stops at a time limit (normally 30 seconds), except for code that is stuck inside Unity itself, such as a confirmation dialog.
 - Scene changes that the code did not save are put back to what is in the file, and every run reports which files changed.
 - Only `public` classes can be used.
