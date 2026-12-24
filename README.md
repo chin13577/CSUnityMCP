@@ -120,6 +120,8 @@ Times are the median of 5 calls, without the time the AI needs to think. None of
 - The AI decides whether to ask before running code (`ask_user`). To be asked every time, do not permanently allow `run_csharp` in Claude Code.
 - While there is unsaved work or you are playing the game yourself, it runs only if you agree (`beside_user`). Code that could save or lose your unsaved work, such as `SaveAssets` or opening another scene, always asks you first.
   Only direct calls to such functions are recognised.
+- An `.asset` that Unity marks as changed, but that still equals its file, does not count as unsaved work. This works for assets that `run_csharp` saved itself, and for classes without code that runs on loading, such as `OnEnable`. In all other cases the mark counts.
+- If the server and the Unity package are of different versions, the result says so and tells what to do.
 - It stops at a time limit (normally 30 seconds), except for code that is stuck inside Unity itself, such as a confirmation dialog.
 - Scene changes that the code did not save are put back to what is in the file, and every run reports which files changed.
 - Only `public` classes can be used.

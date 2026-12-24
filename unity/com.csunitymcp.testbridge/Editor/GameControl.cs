@@ -19,6 +19,8 @@ namespace CSUnityMCP
         [Serializable] class Ask
         {
             public string id, op, scene, target, text;
+            /// Version of the csunitymcp that asks; servers before 0.5.3 do not tell.
+            public string server;
             /// The user agreed: to stop a game they started, to have it used, or to
             /// have code run beside their unsaved work.
             public bool theirs;
@@ -815,6 +817,19 @@ namespace CSUnityMCP
 
         // ----
 
+        /// What to do when the server and this package do not belong together, or null.
+        static string OtherVersion(string server)
+        {
+            var package = Updater.Package?.version;
+            if (package == null || server == package)
+                return null;
+            var known = Version.TryParse(server, out var theirs) & Version.TryParse(package, out var here);
+            return "VERSIONS DIFFER: the running csunitymcp server is " + (string.IsNullOrEmpty(server) ? "older than 0.5.3" : server)
+                + ", the package in Unity is " + package + ". Parameters named here may be missing. "
+                + (known && theirs > here ? "Tell the user to update the package in Window > CSUnityMCP."
+                    : "Tell the user to start a new session or reconnect this MCP server; if that does not help, to install the server in Window > CSUnityMCP.");
+        }
+
         static void Reply(string status, string message, List<Element> elements = null, int width = 0, int height = 0, Action<Answer> more = null)
         {
             ConsoleRecorder.Save();
@@ -833,6 +848,11 @@ namespace CSUnityMCP
                 width = width, height = height, elements = elements ?? new List<Element>(),
             };
             more?.Invoke(answer);
+            var versions = OtherVersion(Current.server);
+            if (versions != null && status == "refused")
+                answer.message += " " + versions;
+            else if (versions != null)
+                answer.notes.Add(versions);
             for (var attempt = 0; ; attempt++)
             {
                 try

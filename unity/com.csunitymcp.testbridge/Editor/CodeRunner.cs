@@ -94,6 +94,7 @@ namespace CSUnityMCP
         }
 
         /// Assets and import settings with changes that Unity can still save.
+        /// Without those that are marked as changed but equal their file.
         static List<string> DirtyAssets()
         {
             var names = new SortedSet<string>(StringComparer.Ordinal);
@@ -108,6 +109,7 @@ namespace CSUnityMCP
                     else if (Savable(o, path))
                         names.Add(path);
                 }
+            names.RemoveWhere(OnDisk.Same);
             return new List<string>(names);
         }
 
@@ -158,6 +160,7 @@ namespace CSUnityMCP
                         main.Abort();
             }) { IsBackground = true };
             watch.Start();
+            OnDisk.StartNoting();
             try
             {
                 var result = entry();
@@ -184,6 +187,7 @@ namespace CSUnityMCP
             finally
             {
                 ended.Set();
+                OnDisk.KeepNotes();
             }
             if (editing)
                 Tidy(scenes, users, openWork, outcome);

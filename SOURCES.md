@@ -57,6 +57,11 @@
 - `Sprite.textureRect` เป็นเศษพิกเซลได้
 - ถ้าเปิดแต่มุมมอง Simulator จะไม่มีหน้าต่าง Game view ให้เปลี่ยนขนาด จึงเปิดชั่วคราวแล้วปิด และคืนมุมมองเดิม
 - ระหว่าง Play เขียนและ import prefab, material และ `.asset` ใหม่ได้ ค่าใหม่ใช้ได้ทันทีและยังอยู่หลังหยุดเกม
+- `Undo.RecordObject` แล้ว save ไม่ทำให้ asset ติดธง dirty อีก แม้หลัง `FlushUndoRecordObjects` แต่ Inspector ที่เรียก `SetDirty` ตอนวาดทำให้ติดธงโดยเนื้อหาไม่เปลี่ยน
+- `InternalEditorUtility.LoadSerializedFileAndForget` เรียก `OnEnable` และ `OnValidate` ของคลาสในสำเนา คลาสที่เก็บตัวเองใน static จะเสีย จึงใช้เฉพาะคลาสที่ไม่มีโค้ดแบบนี้
+  ส่วน `SaveToSerializedFileAndForget` ไม่รับ object ที่อยู่ในไฟล์ของโปรเจกต์แล้ว
+- `EditorJsonUtility.ToJson` ยังแสดง GUID ของ asset ที่หายไปแล้ว จึงแยกจากช่องที่ถูกล้างได้
+- `AssetDatabase.SaveAssetIfDirty` เรียก `AssetModificationProcessor.OnWillSaveAssets` ก่อนเขียนไฟล์
 
 ไม่ได้เทียบ: ParticleSystem, ไฟล์ `.asset`, prefab ของ asset สำเร็จรูป, และช่องที่มีเพียงฝั่งเดียว
 เช่นช่องที่เพิ่มใน script แล้วแต่ยังไม่เคย save ลงไฟล์ ซึ่ง MCP ไม่แสดง

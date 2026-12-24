@@ -219,6 +219,8 @@ impl Bridge {
             return Err(Miss::Busy);
         }
         body["id"] = id.clone().into();
+        // The add-on tells when it is of another version.
+        body["server"] = env!("CARGO_PKG_VERSION").into();
         body["timeMs"] = (now.as_millis() as u64).into();
         let tmp = self.dir.join(format!("{id}.tmp"));
         std::fs::write(&tmp, body.to_string()).and_then(|_| std::fs::rename(&tmp, &file)).map_err(|e| Miss::Failed(e.to_string()))?;
