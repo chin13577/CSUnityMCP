@@ -59,18 +59,26 @@ Remove `csunitymcp` from `.mcp.json`, remove the `com.csunitymcp.testbridge` lin
 ## Performance
 Measured on 2026-12-24 with a real Unity 6 game: 2,007 prefabs (576 MB), 139 scenes and 12,339 `.meta` files. PC: AMD Ryzen 7 8700F 8-Core Processor, 32 GB RAM.
 
-### The same question to Claude, with and without CSUnityMCP
-"Which prefabs and scenes contain this component, including through nested prefabs?" Claude Sonnet 5.6, median of 3 runs each. All runs gave the complete list of 12 files.
+![Bar chart of the time Claude took for 8 tasks with and without CSUnityMCP. The numbers are in the table below.](docs/benchmark.svg)
 
-| | With CSUnityMCP | Without MCP | |
+### Eight tasks given to Claude, with and without CSUnityMCP
+| Task | With CSUnityMCP | Without MCP | Faster |
 |---|---|---|---|
-| Time | **14.5 s** | 137.6 s | 9 times faster |
-| Input tokens, including cache | **118k** | 332k | 65% fewer |
-| Tool calls | **3** | 9 | |
-| Cost | **$0.05** | $0.77 | |
+| Find where a component is used | **14.5 s** | 137.6 s | 9.5 times |
+| Find broken references | **35 s** | 344 s | 9.8 times |
+| Add an object | **33 s** | 76 s | 2.3 times |
+| Find and fix a dead button | **96 s** | 168 s | 1.8 times |
+| Change a value in a nested prefab | 15 s | 16 s | about the same |
+| Find a text in a prefab | 11 s | 12 s | about the same |
+| Change a text in a scene | 15 s | 13 s | about the same |
+| Read values in a nested prefab | 16 s | 12 s | 4 s slower |
 
-- Without MCP, Claude Code also consulted a larger model (its advisor) in every run, which took part of the time and most of the cost. Without that part the cost was $0.14.
-- This is a search through the whole project, where the server helps most. For reading or changing one value in one file, Claude was about as fast without it (one run each, version before 0.4.1).
+Claude Sonnet 5.6. Every task was solved correctly both ways. The two searches and the two text tasks used a copy of the game above; the other four used a small test project.
+
+- **Where it helps:** searching the whole project, and work that needs Unity itself, such as adding objects and playing the game. **Where it does not:** reading or changing one thing in one file, which Claude does about as fast alone.
+- **How sure this is:** the first task is the median of 3 runs with 0.5.2. The others were run once each on 2026-12-23, with a version before 0.4.1, so take them as a rough picture: single runs can differ a lot.
+- **First task in detail:** 118k input tokens instead of 332k (including cache), and 3 tool calls instead of 9.
+- Claude Code sometimes consults a larger model by itself (its advisor), and that time is included. In the first task it did so in every run without MCP.
 
 ### The server itself
 | | |

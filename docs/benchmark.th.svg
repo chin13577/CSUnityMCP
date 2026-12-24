@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 658" width="920" height="658" role="img" font-family="'Segoe UI','Leelawadee UI','Noto Sans','Noto Sans Thai',Thonburi,Helvetica,Arial,sans-serif"><title>งานเดียวกัน AI ตัวเดียวกัน มีและไม่มี CSUnityMCP</title><rect width="920" height="658" rx="14" fill="#191919"/>
+<text x="32" y="44" font-size="22" fill="#efefef" font-weight="600" text-anchor="start">งานเดียวกัน AI ตัวเดียวกัน มีและไม่มี CSUnityMCP</text>
+<text x="32" y="68" font-size="14" fill="#9c9c9c" font-weight="400" text-anchor="start">เวลาที่ Claude Sonnet 5.6 ใช้จนเสร็จ (วินาที) ยิ่งสั้นยิ่งดี</text>
+<rect x="32" y="88" width="205" height="94" rx="8" fill="#242424"/>
+<text x="46" y="125" font-size="30" fill="#efefef" font-weight="600" text-anchor="start">9×</text>
+<text x="46" y="149" font-size="13" fill="#b8b8b8" font-weight="400" text-anchor="start">เร็วกว่า ตอนหาว่า</text>
+<text x="46" y="167" font-size="13" fill="#b8b8b8" font-weight="400" text-anchor="start">component ถูกใช้ที่ไหน</text>
+<rect x="249" y="88" width="205" height="94" rx="8" fill="#242424"/>
+<text x="263" y="125" font-size="30" fill="#efefef" font-weight="600" text-anchor="start">65%</text>
+<text x="263" y="149" font-size="13" fill="#b8b8b8" font-weight="400" text-anchor="start">ใช้ token ขาเข้าน้อยกว่า</text>
+<text x="263" y="167" font-size="13" fill="#b8b8b8" font-weight="400" text-anchor="start">ในคำถามเดียวกันนั้น</text>
+<rect x="466" y="88" width="205" height="94" rx="8" fill="#242424"/>
+<text x="480" y="125" font-size="30" fill="#efefef" font-weight="600" text-anchor="start">8 / 8</text>
+<text x="480" y="149" font-size="13" fill="#b8b8b8" font-weight="400" text-anchor="start">งานตอบถูกครบ</text>
+<text x="480" y="167" font-size="13" fill="#b8b8b8" font-weight="400" text-anchor="start">ทั้งแบบมีและไม่มี</text>
+<rect x="683" y="88" width="205" height="94" rx="8" fill="#242424"/>
+<text x="697" y="125" font-size="30" fill="#efefef" font-weight="600" text-anchor="start">13 MB</text>
+<text x="697" y="149" font-size="13" fill="#b8b8b8" font-weight="400" text-anchor="start">RAM ตอนเริ่ม</text>
+<text x="697" y="167" font-size="13" fill="#b8b8b8" font-weight="400" text-anchor="start">65 MB หลังสร้างดัชนี</text>
+<rect x="300" y="202" width="12" height="12" rx="3" fill="#338ced"/>
+<text x="318" y="213" font-size="13" fill="#efefef" font-weight="400" text-anchor="start">มี CSUnityMCP</text>
+<rect x="460" y="202" width="12" height="12" rx="3" fill="#e76624"/>
+<text x="478" y="213" font-size="13" fill="#efefef" font-weight="400" text-anchor="start">ไม่มี MCP</text>
+<text x="284" y="252" font-size="14" fill="#efefef" font-weight="400" text-anchor="end">หาว่า component ถูกใช้ที่ไหน *</text>
+<path d="M300 232h17.9a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-17.9z" fill="#338ced"/>
+<text x="328.9" y="244" font-size="13" fill="#efefef" font-weight="600" text-anchor="start">14.5 วิ</text>
+<path d="M300 248h204.0a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-204.0z" fill="#e76624"/>
+<text x="515.0" y="260" font-size="13" fill="#9c9c9c" font-weight="400" text-anchor="start">137.6 วิ</text>
+<text x="284" y="298" font-size="14" fill="#efefef" font-weight="400" text-anchor="end">หา reference ที่เสีย</text>
+<path d="M300 278h48.9a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-48.9z" fill="#338ced"/>
+<text x="359.9" y="290" font-size="13" fill="#efefef" font-weight="600" text-anchor="start">35 วิ</text>
+<path d="M300 294h516.0a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-516.0z" fill="#e76624"/>
+<text x="827.0" y="306" font-size="13" fill="#9c9c9c" font-weight="400" text-anchor="start">344 วิ</text>
+<text x="284" y="344" font-size="14" fill="#efefef" font-weight="400" text-anchor="end">เพิ่ม object</text>
+<path d="M300 324h45.9a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-45.9z" fill="#338ced"/>
+<text x="356.9" y="336" font-size="13" fill="#efefef" font-weight="600" text-anchor="start">33 วิ</text>
+<path d="M300 340h110.9a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-110.9z" fill="#e76624"/>
+<text x="421.9" y="352" font-size="13" fill="#9c9c9c" font-weight="400" text-anchor="start">76 วิ</text>
+<text x="284" y="390" font-size="14" fill="#efefef" font-weight="400" text-anchor="end">หาและแก้ปุ่มที่กดไม่ติด</text>
+<path d="M300 370h141.1a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-141.1z" fill="#338ced"/>
+<text x="452.1" y="382" font-size="13" fill="#efefef" font-weight="600" text-anchor="start">96 วิ</text>
+<path d="M300 386h250.0a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-250.0z" fill="#e76624"/>
+<text x="561.0" y="398" font-size="13" fill="#9c9c9c" font-weight="400" text-anchor="start">168 วิ</text>
+<text x="284" y="436" font-size="14" fill="#efefef" font-weight="400" text-anchor="end">แก้ค่าใน prefab ที่ซ้อน</text>
+<path d="M300 416h18.7a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-18.7z" fill="#338ced"/>
+<text x="329.7" y="428" font-size="13" fill="#efefef" font-weight="600" text-anchor="start">15 วิ</text>
+<path d="M300 432h20.2a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-20.2z" fill="#e76624"/>
+<text x="331.2" y="444" font-size="13" fill="#9c9c9c" font-weight="400" text-anchor="start">16 วิ</text>
+<text x="284" y="482" font-size="14" fill="#efefef" font-weight="400" text-anchor="end">หาข้อความใน prefab</text>
+<path d="M300 462h12.6a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-12.6z" fill="#338ced"/>
+<text x="323.6" y="474" font-size="13" fill="#efefef" font-weight="600" text-anchor="start">11 วิ</text>
+<path d="M300 478h14.1a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-14.1z" fill="#e76624"/>
+<text x="325.1" y="490" font-size="13" fill="#9c9c9c" font-weight="400" text-anchor="start">12 วิ</text>
+<text x="284" y="528" font-size="14" fill="#efefef" font-weight="400" text-anchor="end">แก้ข้อความใน scene</text>
+<path d="M300 508h18.7a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-18.7z" fill="#338ced"/>
+<text x="329.7" y="520" font-size="13" fill="#9c9c9c" font-weight="400" text-anchor="start">15 วิ</text>
+<path d="M300 524h15.7a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-15.7z" fill="#e76624"/>
+<text x="326.7" y="536" font-size="13" fill="#efefef" font-weight="600" text-anchor="start">13 วิ</text>
+<text x="284" y="574" font-size="14" fill="#efefef" font-weight="400" text-anchor="end">อ่านค่าจาก prefab ที่ซ้อน</text>
+<path d="M300 554h20.2a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-20.2z" fill="#338ced"/>
+<text x="331.2" y="566" font-size="13" fill="#9c9c9c" font-weight="400" text-anchor="start">16 วิ</text>
+<path d="M300 570h14.1a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-14.1z" fill="#e76624"/>
+<text x="325.1" y="582" font-size="13" fill="#efefef" font-weight="600" text-anchor="start">12 วิ</text>
+<path d="M299.5 228V590" stroke="#4a4a4a"/>
+<text x="32" y="634" font-size="12.5" fill="#9c9c9c" font-weight="400" text-anchor="start">* ค่ากลางจาก 3 รอบ ด้วย 0.5.2 ส่วนงานอื่นวัดอย่างละรอบ ด้วยรุ่นก่อน 0.4.1</text>
+</svg>
