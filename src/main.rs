@@ -437,7 +437,7 @@ impl Server {
         self.ask(move |ix| query::odd(ix, &a.asset, &a.objects, a.component.as_deref())).await
     }
 
-    #[tool(description = "Find objects in all prefabs and scenes by name, by component or script, or both.", annotations(read_only_hint = true))]
+    #[tool(description = "Find objects in all prefabs and scenes by name, by component or script, or both. Files that contain them through nested prefabs are listed too, so one call gives every file.", annotations(read_only_hint = true))]
     async fn find_objects(&self, Parameters(a): Parameters<FindArgs>) -> Reply {
         self.ask(move |ix| query::find(ix, a.name.as_deref(), a.component.as_deref(), a.folder.as_deref(), &page(a.offset, a.limit, 40))).await
     }

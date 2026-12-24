@@ -10,7 +10,7 @@ You need Windows, Unity 6 (tested with 6000.5), [git](https://git-scm.com/downlo
 
 1. Add this line to `dependencies` in `Packages/manifest.json`, then switch to Unity and let it load the package:
    ```json
-   "com.csunitymcp.testbridge": "https://github.com/chin13577/CSUnityMCP.git?path=/unity/com.csunitymcp.testbridge#v0.5.1",
+   "com.csunitymcp.testbridge": "https://github.com/chin13577/CSUnityMCP.git?path=/unity/com.csunitymcp.testbridge#v0.5.2",
    ```
 2. In Unity, open `Window > CSUnityMCP` and click **Install server**.
 3. Click **Copy MCP settings for this project** and paste the result into `.mcp.json` in the project folder.
@@ -40,7 +40,7 @@ Remove `csunitymcp` from `.mcp.json`, remove the `com.csunitymcp.testbridge` lin
 |---|---|
 | `asset_outline` | Shows the structure of a prefab or scene |
 | `component_values` | Shows the values of a component, material or ScriptableObject |
-| `find_objects` | Finds objects by name, component or script |
+| `find_objects` | Finds objects by name, component or script, including those that come from nested prefabs |
 | `asset_links` | Shows where an asset is used, or what it uses |
 | `broken_links` | Finds broken references |
 | `odd_values` | Compares similar objects in a prefab or scene and lists values in which a few differ from most |
@@ -55,6 +55,39 @@ Remove `csunitymcp` from `.mcp.json`, remove the `com.csunitymcp.testbridge` lin
 | `console_log` | Reads Console errors and messages with file and line, even after Unity was closed |
 | `run_csharp` | Runs C# code in the Unity Editor, for work the other tools cannot do |
 | `job_status`, `job_cancel` | Shows or cancels a compile, a test run, starting the game, or C# code that has not started yet |
+
+## Performance
+Measured on 2026-12-24 with a real Unity 6 game: 2,007 prefabs (576 MB), 139 scenes and 12,339 `.meta` files. PC: AMD Ryzen 7 8700F 8-Core Processor, 32 GB RAM.
+
+### The same question to Claude, with and without CSUnityMCP
+"Which prefabs and scenes contain this component, including through nested prefabs?" Claude Sonnet 5.6, median of 3 runs each. All runs gave the complete list of 12 files.
+
+| | With CSUnityMCP | Without MCP | |
+|---|---|---|---|
+| Time | **14.5 s** | 137.6 s | 9 times faster |
+| Input tokens, including cache | **118k** | 332k | 65% fewer |
+| Tool calls | **3** | 9 | |
+| Cost | **$0.05** | $0.77 | |
+
+- Without MCP, Claude Code also consulted a larger model (its advisor) in every run, which took part of the time and most of the cost. Without that part the cost was $0.14.
+- This is a search through the whole project, where the server helps most. For reading or changing one value in one file, Claude was about as fast without it (one run each, version before 0.4.1).
+
+### The server itself
+| | |
+|---|---|
+| Size | one 8.3 MB `.exe`, nothing else to install for reading and editing |
+| Start | 0.04 s |
+| First question, which indexes the project | 1.3 s, or 8 s when Windows has not read the files recently |
+| Values of a component | 0.04 s |
+| Find objects by component or name | 0.05 to 0.7 s, 1.5 s in the slowest case tried |
+| All broken references in the project | 0.3 s |
+| Structure of a scene with 2,496 objects | 0.5 s |
+| Where a prefab is used | 0.6 s |
+| Memory at start | 13 MB |
+| Memory after indexing the project | 65 MB |
+| Memory after many large searches in a row | about 450 MB, with peaks of 760 MB |
+
+Times are the median of 5 calls, without the time the AI needs to think. None of this needs Unity to be open.
 
 ## Changing values
 - Numbers, text, on/off, enums (as a number) and references can be changed. The rest of the file stays the same, byte for byte.

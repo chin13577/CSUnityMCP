@@ -10,7 +10,7 @@ MCP server ที่ให้ AI (เช่น Claude Code) ทำงานก�
 
 1. เพิ่มบรรทัดนี้ใน `dependencies` ของ `Packages/manifest.json` แล้วกลับไปที่ Unity ให้โหลด package
    ```json
-   "com.csunitymcp.testbridge": "https://github.com/chin13577/CSUnityMCP.git?path=/unity/com.csunitymcp.testbridge#v0.5.1",
+   "com.csunitymcp.testbridge": "https://github.com/chin13577/CSUnityMCP.git?path=/unity/com.csunitymcp.testbridge#v0.5.2",
    ```
 2. ใน Unity เปิด `Window > CSUnityMCP` แล้วกด **Install server**
 3. กด **Copy MCP settings for this project** แล้ววางลงในไฟล์ `.mcp.json` ที่โฟลเดอร์ของโปรเจกต์
@@ -40,7 +40,7 @@ MCP server ที่ให้ AI (เช่น Claude Code) ทำงานก�
 |---|---|
 | `asset_outline` | โครงสร้างของ prefab หรือ scene |
 | `component_values` | ค่าของ component, material หรือ ScriptableObject |
-| `find_objects` | หา object ตามชื่อ, component หรือ script |
+| `find_objects` | หา object ตามชื่อ, component หรือ script รวมที่มาจาก prefab ซ้อน |
 | `asset_links` | asset ถูกใช้ที่ไหน หรือใช้อะไรบ้าง |
 | `broken_links` | reference ที่เสีย |
 | `odd_values` | เทียบ object ที่ควรเหมือนกันใน prefab หรือ scene แล้วบอกค่าที่มีไม่กี่ตัวต่างจากส่วนใหญ่ |
@@ -55,6 +55,39 @@ MCP server ที่ให้ AI (เช่น Claude Code) ทำงานก�
 | `console_log` | อ่าน error และข้อความใน Console พร้อมไฟล์และบรรทัด อ่านได้แม้ Unity ปิดไปแล้ว |
 | `run_csharp` | รันโค้ด C# ใน Unity Editor สำหรับงานที่ tool อื่นทำไม่ได้ |
 | `job_status`, `job_cancel` | ดูสถานะหรือยกเลิก compile, เทส การเปิดเกม และโค้ด C# ที่ยังไม่เริ่มรัน |
+
+## ประสิทธิภาพ
+วัดเมื่อ 2026-12-24 กับเกม Unity 6 จริง: prefab 2,007 ไฟล์ (576 MB), scene 139 ไฟล์ และ `.meta` 12,339 ไฟล์ เครื่องที่วัด: AMD Ryzen 7 8700F 8-Core Processor, RAM 32 GB
+
+### ถาม Claude คำถามเดียวกัน แบบมีและไม่มี CSUnityMCP
+"prefab กับ scene ไหนบ้างที่มี component นี้ นับรวมที่มาจาก prefab ซ้อน" ใช้ Claude Sonnet 5.6 ค่ากลางจากแบบละ 3 รอบ ทุกรอบตอบครบทั้ง 12 ไฟล์
+
+| | มี CSUnityMCP | ไม่มี MCP | |
+|---|---|---|---|
+| เวลา | **14.5 วินาที** | 137.6 วินาที | เร็วกว่า 9 เท่า |
+| token ขาเข้า รวม cache | **118k** | 332k | น้อยกว่า 65% |
+| เรียกเครื่องมือ | **3 ครั้ง** | 9 ครั้ง | |
+| ค่าใช้จ่าย | **$0.05** | $0.77 | |
+
+- ฝั่งไม่มี MCP, Claude Code เรียก AI ตัวใหญ่กว่ามาปรึกษา (advisor) ทุกรอบ ซึ่งกินเวลาส่วนหนึ่งและเป็นค่าใช้จ่ายส่วนใหญ่ ถ้าไม่นับส่วนนั้น ค่าใช้จ่ายคือ $0.14
+- โจทย์นี้เป็นการค้นทั้งโปรเจกต์ ซึ่งเป็นงานที่ MCP ช่วยได้มากที่สุด ส่วนการอ่านหรือแก้ค่าเดียวในไฟล์เดียว ไม่มี MCP ก็เร็วพอๆ กัน (วัดอย่างละรอบ ด้วยรุ่นก่อน 0.4.1)
+
+### ตัว server
+| | |
+|---|---|
+| ขนาด | `.exe` ไฟล์เดียว 8.3 MB งานอ่านและแก้ค่าไม่ต้องลงอะไรเพิ่ม |
+| เริ่มทำงาน | 0.04 วินาที |
+| คำถามแรก ซึ่งสร้างดัชนีของโปรเจกต์ | 1.3 วินาที หรือ 8 วินาทีถ้า Windows ไม่ได้อ่านไฟล์เหล่านี้มาสักพัก |
+| ดูค่าของ component | 0.04 วินาที |
+| หา object ตาม component หรือชื่อ | 0.05 ถึง 0.7 วินาที ช้าสุดที่ลองคือ 1.5 วินาที |
+| หา reference ที่เสียทั้งโปรเจกต์ | 0.3 วินาที |
+| โครงสร้างของ scene ที่มี 2,496 object | 0.5 วินาที |
+| หาว่า prefab ถูกใช้ที่ไหน | 0.6 วินาที |
+| RAM ตอนเริ่ม | 13 MB |
+| RAM หลังสร้างดัชนีของโปรเจกต์ | 65 MB |
+| RAM หลังค้นหนักๆ ต่อกันหลายครั้ง | ราว 450 MB สูงสุดชั่วขณะ 760 MB |
+
+เวลาเป็นค่ากลางจากการเรียก 5 ครั้ง ไม่รวมเวลาที่ AI คิด และทั้งหมดนี้ไม่ต้องเปิด Unity
 
 ## การแก้ค่า
 - แก้ได้: ตัวเลข, ข้อความ, เปิดปิด, enum (ใส่เป็นเลข) และ reference ส่วนอื่นของไฟล์เหมือนเดิมทุก byte

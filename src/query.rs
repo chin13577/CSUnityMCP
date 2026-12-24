@@ -3,8 +3,9 @@
 use crate::index::{extension, is_builtin, is_scanned, line_of, parse_guid, Guid, Index, Link, Role};
 use crate::scene::{Loaded, Loader, Object};
 use crate::yaml::{self, Node};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 type Answer = Result<String, String>;
 
@@ -619,16 +620,13 @@ pub fn find(index: &Index, name: Option<&str>, component: Option<&str>, folder: 
     let wanted = component.map(|c| c.trim_end_matches(".cs").to_lowercase());
     let mut scripts: HashMap<(Guid, i64), bool> = HashMap::new();
     let mut hits: BTreeMap<&str, Vec<i64>> = BTreeMap::new();
-    for (path, f) in index.files.iter().filter(|(p, _)| holds_objects(p) && in_folder(p, folder)) {
+    for (path, f) in index.files.iter().filter(|(p, _)| holds_objects(p)) {
         let mut owners: HashSet<i64> = HashSet::new();
         if let Some(w) = &wanted {
             for o in &f.objs {
                 let yes = match o.script {
                     Some(s) => *scripts.entry(s).or_insert_with(|| {
-                        index.script_name(s).is_some_and(|n| {
-                            let n = n.to_lowercase();
-                            n == *w || n.rsplit('.').next() == Some(w)
-                        })
+                        index.script_name(s).is_some_and(|n| is_type(&n, w))
                     }),
                     None => o.class != 1 && o.class != 1001 && !o.stripped && o.kind.eq_ignore_ascii_case(w),
                 };
@@ -650,9 +648,25 @@ pub fn find(index: &Index, name: Option<&str>, component: Option<&str>, folder: 
         }
     }
     let mut loader = Loader::new(index);
-    let total: usize = hits.values().map(Vec::len).sum();
-    let mut out = format!("{total} match(es) in {} file(s)\n", hits.len());
+    let mut placing = placements(index, hits.keys().copied().filter(|p| p.ends_with(".prefab")));
+    placing.retain(|p| in_folder(p, folder));
+    hits.retain(|p, _| in_folder(p, folder));
+    let own: usize = hits.values().map(Vec::len).sum();
+    let end = page.offset.saturating_add(page.limit);
+    // Merging takes time, so only the files on this page are merged.
+    let shown: Vec<&String> = placing.iter().take(end.saturating_sub(own)).skip(page.offset.saturating_sub(own)).collect();
+    let nested = nested_hits(index, &shown, &hits, name.as_deref(), wanted.as_deref());
+    let sure = shown.len() == placing.len();
+    let extra: Vec<&String> = if sure { nested.iter().map(|(p, _)| p).collect() } else { placing.iter().collect() };
+    let files = hits.len() + extra.iter().filter(|p| !hits.contains_key(p.as_str())).count();
+    let mut out = format!(
+        "{}{files} file(s) contain a match. Nested prefabs and variants are included, at every depth.\n",
+        if sure { "" } else { "Up to " }
+    );
     let mut n = 0;
+    if own > page.offset {
+        let _ = writeln!(out, "\nStored in the file itself: {own} match(es) in {} file(s)", hits.len());
+    }
     for (path, ids) in &hits {
         let start = n;
         n += ids.len();
@@ -680,27 +694,91 @@ pub fn find(index: &Index, name: Option<&str>, component: Option<&str>, folder: 
             }
         }
     }
-    page.more(total, &mut out);
-    let placed = placements(index, hits.keys().copied().filter(|p| p.ends_with(".prefab")));
-    if !placed.is_empty() {
-        let list: Vec<&str> = placed.iter().take(5).map(String::as_str).collect();
-        let _ = writeln!(
-            out,
-            "These prefabs are also placed inside {} other file(s), which contain the same objects: {}{}",
-            placed.len(),
-            list.join(", "),
-            if placed.len() > 5 { ", ..." } else { "" }
-        );
+    if !nested.is_empty() {
+        let _ = writeln!(out, "\nComing from a nested prefab: {}{} file(s)", if sure { "" } else { "up to " }, extra.len());
+        for (_, line) in &nested {
+            let _ = writeln!(out, "{line}");
+        }
     }
+    page.more(own + placing.len(), &mut out);
     unread_note(index, folder, holds_objects, &mut out);
     Ok(out)
 }
 
-/// Files that hold instances of the given prefabs, directly or through others.
-fn placements<'a>(index: &Index, prefabs: impl Iterator<Item = &'a str>) -> Vec<String> {
-    let start: HashSet<String> = prefabs.map(str::to_string).collect();
-    let mut seen = start.clone();
-    let mut todo: Vec<String> = start.iter().cloned().collect();
+/// Those of the files that really get matching objects from prefabs placed in
+/// them, each with a line that says how many and from where. The files are merged
+/// to find out, since they may remove or rename what they place.
+fn nested_hits(
+    index: &Index,
+    paths: &[&String],
+    hits: &BTreeMap<&str, Vec<i64>>,
+    name: Option<&str>,
+    wanted: Option<&str>,
+) -> Vec<(String, String)> {
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut loader = Loader::new(index);
+        let mut found = vec![];
+        while let Some(path) = paths.get(next.fetch_add(1, Ordering::Relaxed)) {
+            found.extend(nested_line(&mut loader, path, hits, name, wanted).map(|line| (path.to_string(), line)));
+        }
+        found
+    };
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 4).min(paths.len());
+    let mut found: Vec<(String, String)> = std::thread::scope(|s| {
+        let running: Vec<_> = (0..workers).map(|_| s.spawn(work)).collect();
+        running.into_iter().flat_map(|w| w.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+    });
+    found.sort();
+    found
+}
+
+fn nested_line(loader: &mut Loader, path: &str, hits: &BTreeMap<&str, Vec<i64>>, name: Option<&str>, wanted: Option<&str>) -> Option<String> {
+    let index = loader.index;
+    let l = match loader.load(path) {
+        Ok(l) => l,
+        Err(why) => return Some(format!("{path}  (places a prefab with matches, but could not be merged: {why})")),
+    };
+    let mut count = 0;
+    let mut from: BTreeSet<&str> = BTreeSet::new();
+    for go in l.objects.iter().filter(|o| o.class == 1) {
+        if name.is_some_and(|n| !l.name(go.id).to_lowercase().contains(n)) {
+            continue;
+        }
+        let source = match wanted {
+            Some(w) => l.comps(go.id).filter(|c| c.from.is_some()).find(|c| is_type(&type_name(index, c), w)).and_then(|c| c.from.as_deref()),
+            None => go.from.as_deref(),
+        };
+        // A placed prefab that was itself given the name is listed as stored here.
+        let listed = |i: i64| hits.get(path).is_some_and(|h| h.contains(&i));
+        let root = |i: i64| index.files[path].objs.iter().any(|o| o.id == i && o.name.as_deref() == Some(l.name(go.id)));
+        if wanted.is_none() && go.origin.is_some_and(|(i, _)| listed(i) && root(i)) {
+            continue;
+        }
+        if let Some(p) = source {
+            count += 1;
+            from.insert(p);
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let more = if from.len() > 3 { format!(" and {} more", from.len() - 3) } else { String::new() };
+    let list = from.into_iter().take(3).collect::<Vec<_>>().join(", ");
+    Some(format!("{path}  ({count} match(es), from {list}{more})"))
+}
+
+/// Whether a type, with or without its namespace, is the one asked for in lower case.
+fn is_type(name: &str, wanted: &str) -> bool {
+    let n = name.to_lowercase();
+    n == wanted || n.rsplit('.').next() == Some(wanted)
+}
+
+/// Files that hold instances of the given prefabs, directly or through others,
+/// including those of the given prefabs that hold another one.
+fn placements<'a>(index: &Index, prefabs: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
+    let mut todo: Vec<String> = prefabs.map(str::to_string).collect();
+    let mut seen = BTreeSet::new();
     while let Some(p) = todo.pop() {
         let g = index.files.get(&p).map_or(0, |f| f.guid);
         for u in index.users.get(&g).into_iter().flatten() {
@@ -710,9 +788,7 @@ fn placements<'a>(index: &Index, prefabs: impl Iterator<Item = &'a str>) -> Vec<
             }
         }
     }
-    let mut v: Vec<String> = seen.difference(&start).cloned().collect();
-    v.sort();
-    v
+    seen
 }
 
 /// Name of the field a reference is stored in.
@@ -994,6 +1070,40 @@ mod tests {
         assert!(out.contains("Transform.m_LocalPosition.y: 5 in 3, but\n  7 in Row2") && !out.contains("Position.z"), "{out}");
         assert!(odd(&index, "Assets/s.unity", "Row1", None).unwrap_err().contains("At least 3"));
         assert!(fits_name("A/OkBtn/Label", "*Btn/Label") && !fits_name("A/OkBtn/x/Label", "*Btn/Label") && !fits_name("A/Label2", "Label"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn find_follows_nested_prefabs() {
+        let dir = std::env::temp_dir().join(format!("csum-find-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Assets/Sub")).unwrap();
+        let w = |n: &str, guid: u32, s: &str| {
+            std::fs::write(dir.join("Assets").join(n), format!("%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n{s}")).unwrap();
+            std::fs::write(dir.join("Assets").join(format!("{n}.meta")), format!("fileFormatVersion: 2\nguid: {guid:032x}\n")).unwrap();
+        };
+        let place = |id: u32, guid: u32, removed: &str| {
+            format!("--- !u!1001 &{id}\nPrefabInstance:\n  m_Modification:\n    m_TransformParent: {{fileID: 0}}\n    m_Modifications: []\n    m_RemovedComponents:{removed}\n  m_SourcePrefab: {{fileID: 100100000, guid: {guid:032x}, type: 3}}\n")
+        };
+        w("Cell.prefab", 1, "--- !u!1 &10\nGameObject:\n  m_Component:\n  - component: {fileID: 11}\n  - component: {fileID: 12}\n  m_Name: Cell\n  m_IsActive: 1\n--- !u!4 &11\nTransform:\n  m_GameObject: {fileID: 10}\n  m_Children: []\n  m_Father: {fileID: 0}\n--- !u!65 &12\nBoxCollider:\n  m_GameObject: {fileID: 10}\n");
+        w("Row.prefab", 2, &place(100, 1, " []"));
+        w("Sub/Deep.unity", 3, &(place(300, 2, " []") + &place(400, 1, " []")));
+        w("Bare.unity", 4, &place(500, 1, &format!("\n    - {{fileID: 12, guid: {:032x}, type: 3}}", 1)));
+        let mut index = Index::new(dir.clone());
+        index.refresh();
+        let ask = |folder: Option<&str>, offset, limit| find(&index, None, Some("BoxCollider"), folder, &Page { offset, limit }).unwrap();
+        let out = ask(None, 0, 40);
+        assert!(out.starts_with("3 file(s) contain a match.") && out.contains("1 match(es) in 1 file(s)\nAssets/Cell.prefab"), "{out}");
+        assert!(out.contains("Assets/Sub/Deep.unity  (2 match(es), from Assets/") && out.contains("Assets/Row.prefab  (1 match(es), from Assets/Cell.prefab)"), "{out}");
+        assert!(!out.contains("Bare"), "{out}");
+        // The source prefab lies outside the folder searched.
+        let out = ask(Some("Sub"), 0, 40);
+        assert!(out.starts_with("1 file(s)") && out.contains("Deep.unity") && !out.contains("Cell.prefab\n"), "{out}");
+        // Pages run on from the stored matches into the nested ones.
+        let out = ask(None, 0, 1);
+        assert!(out.contains("3 more; continue with offset=1") && out.starts_with("Up to 4 file(s)") && !out.contains("Row.prefab"), "{out}");
+        let out = ask(None, 1, 2);
+        assert!(out.contains("Row.prefab") && !out.contains("Deep.unity") && out.contains("1 more; continue with offset=3"), "{out}");
+        assert!(ask(None, 3, 1).contains("Deep.unity"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
