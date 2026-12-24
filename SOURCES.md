@@ -55,6 +55,7 @@
   การลบแค่ในหน่วยความจำจึงไม่พอ ต้องสั่ง `SaveToHDD` ด้วย (ทดลองแล้วรายการค้างจริง)
 - นอก Play Mode `Screen.width/height` ไม่ใช่ขนาดของ Game view จึงใช้ `Handles.GetMainGameViewSize`
 - `Sprite.textureRect` เป็นเศษพิกเซลได้
+- ถ้าเปิดแต่มุมมอง Simulator จะไม่มีหน้าต่าง Game view ให้เปลี่ยนขนาด จึงเปิดชั่วคราวแล้วปิด และคืนมุมมองเดิม
 - ระหว่าง Play เขียนและ import prefab, material และ `.asset` ใหม่ได้ ค่าใหม่ใช้ได้ทันทีและยังอยู่หลังหยุดเกม
 
 ไม่ได้เทียบ: ParticleSystem, ไฟล์ `.asset`, prefab ของ asset สำเร็จรูป, และช่องที่มีเพียงฝั่งเดียว

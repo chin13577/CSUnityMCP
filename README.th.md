@@ -10,7 +10,7 @@ MCP server ที่ให้ AI (เช่น Claude Code) ทำงานก�
 
 1. เพิ่มบรรทัดนี้ใน `dependencies` ของ `Packages/manifest.json` แล้วกลับไปที่ Unity ให้โหลด package
    ```json
-   "com.csunitymcp.testbridge": "https://github.com/chin13577/CSUnityMCP.git?path=/unity/com.csunitymcp.testbridge#v0.5.0",
+   "com.csunitymcp.testbridge": "https://github.com/chin13577/CSUnityMCP.git?path=/unity/com.csunitymcp.testbridge#v0.5.1",
    ```
 2. ใน Unity เปิด `Window > CSUnityMCP` แล้วกด **Install server**
 3. กด **Copy MCP settings for this project** แล้ววางลงในไฟล์ `.mcp.json` ที่โฟลเดอร์ของโปรเจกต์

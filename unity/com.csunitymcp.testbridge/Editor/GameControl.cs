@@ -345,7 +345,7 @@ namespace CSUnityMCP
                     if (Step == "shot" && Waited > 3)
                     {
                         // The Game view is probably closed or behind another tab.
-                        EditorApplication.ExecuteMenuItem("Window/General/Game");
+                        Pictures.ShowGame();
                         ScreenCapture.CaptureScreenshot(ShotFile);
                         Step = "shot again";
                     }

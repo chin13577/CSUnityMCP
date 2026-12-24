@@ -65,6 +65,28 @@ namespace CSUnityMCP
             return open.Length > 0 ? (EditorWindow)open[0] : null;
         }
 
+        /// Kept while a Game view is open only for the pictures.
+        const string OpenedKey = "CSUnityMCP.GameViewOpened";
+        const string SimulatorKey = "CSUnityMCP.WasSimulator";
+
+        static EditorWindow Simulator()
+        {
+            foreach (var w in Resources.FindObjectsOfTypeAll<EditorWindow>())
+                if (w.GetType().Name == "SimulatorWindow")
+                    return w;
+            return null;
+        }
+
+        /// Brings the game to the front, in the Simulator if that is what the user has.
+        internal static void ShowGame()
+        {
+            var simulator = View() == null ? Simulator() : null;
+            if (simulator != null)
+                simulator.Focus();
+            else
+                EditorApplication.ExecuteMenuItem("Window/General/Game");
+        }
+
         const string OurSize = "csunitymcp";
 
         /// Takes our size out of the Game view's size menu. Unity keeps that menu
@@ -98,9 +120,16 @@ namespace CSUnityMCP
                 var parts = item.Split('x');
                 sizes.Add(new Vector2Int(int.Parse(parts[0]), int.Parse(parts[1])));
             }
+            // The Simulator has the size of its device, so a Game view is needed.
+            SessionState.SetBool(SimulatorKey, PlayModeWindow.GetViewType() == PlayModeWindow.PlayModeViewTypes.SimulatorView);
             if (View() == null)
+            {
                 EditorApplication.ExecuteMenuItem("Window/General/Game");
+                SessionState.SetBool(OpenedKey, View() != null);
+            }
             var view = View();
+            if (view != null)
+                view.Focus();
             var able = view != null && Selected != null;
             try
             {
@@ -113,7 +142,10 @@ namespace CSUnityMCP
                 able = false;
             }
             if (!able)
+            {
+                PutViewBack();
                 return "The size of the Game view cannot be changed and put back in this version of Unity.";
+            }
             SessionState.SetString(SizeKey, string.Join(",", Array.ConvertAll(Views(), v => Selected.GetValue(v).ToString())));
             next = -1;
             try
@@ -150,6 +182,19 @@ namespace CSUnityMCP
             ForgetSize();
             foreach (EditorWindow view in views)
                 view.Repaint();
+            PutViewBack();
+        }
+
+        static void PutViewBack()
+        {
+            var view = View();
+            if (SessionState.GetBool(OpenedKey, false) && view != null)
+                view.Close();
+            SessionState.EraseBool(OpenedKey);
+            var simulator = SessionState.GetBool(SimulatorKey, false) ? Simulator() : null;
+            SessionState.EraseBool(SimulatorKey);
+            if (simulator != null)
+                simulator.Focus();
         }
 
         /// Goes on with the sizes. True when done; `problem` tells why not.
@@ -297,14 +342,14 @@ namespace CSUnityMCP
                 return true;
             }
             // Unity leaves out frames of a window that nobody looks at.
-            var view = View();
+            var view = PlayModeWindow.GetViewType() == PlayModeWindow.PlayModeViewTypes.SimulatorView ? Simulator() : View();
             if (view != null)
                 view.Repaint();
             if (Shots.Count == 0 && !brought && EditorApplication.timeSinceStartup - since > 3)
             {
                 // The Game view is probably closed or behind another tab.
                 brought = true;
-                EditorApplication.ExecuteMenuItem("Window/General/Game");
+                ShowGame();
             }
             if (EditorApplication.isPlaying && EditorApplication.timeSinceStartup - since < seconds + 10)
                 return false;

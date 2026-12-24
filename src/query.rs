@@ -289,9 +289,11 @@ impl Printer<'_> {
     fn leaves(&mut self, n: &Node, at: String, out: &mut Vec<(String, String, usize)>) {
         if !at.is_empty() && let Some(t) = self.inline(n) {
             if let (Node::Map(m), None) = (n, n.as_ref()) {
-                out.extend(m.iter().filter_map(|(k, v)| Some((format!("{at}.{k}"), v.text()?.to_string(), at.len()))));
+                out.extend(m.iter().filter_map(|(k, v)| Some((format!("{at}.{k}"), v.text().map(|t| if t == "-0" { "0" } else { t })?.to_string(), at.len()))));
             }
-            out.push((at, t, 0));
+            // Unity writes 0 both ways, which means nothing.
+            let t = if let Node::Map(_) = n { t.replace(" -0,", " 0,").replace(" -0)", " 0)") } else { t };
+            out.push((at, if t == "-0" { "0".into() } else { t }, 0));
             return;
         }
         match n {
@@ -979,7 +981,7 @@ mod tests {
         for i in 1..=4 {
             let (id, volume) = (i * 10, if i == 3 { "0.5" } else { "1" });
             let _ = writeln!(s, "--- !u!1 &{id}\nGameObject:\n  m_Component:\n  - component: {{fileID: {}}}\n  - component: {{fileID: {}}}\n  m_Name: Row{i}\n  m_IsActive: 1", id + 1, id + 2);
-            let _ = writeln!(s, "--- !u!4 &{}\nTransform:\n  m_GameObject: {{fileID: {id}}}\n  m_RootOrder: {i}\n  m_LocalPosition: {{x: {i}, y: {}, z: 0}}\n  m_Children: []\n  m_Father: {{fileID: 0}}", id + 1, if i == 2 { 7 } else { 5 });
+            let _ = writeln!(s, "--- !u!4 &{}\nTransform:\n  m_GameObject: {{fileID: {id}}}\n  m_RootOrder: {i}\n  m_LocalPosition: {{x: {i}, y: {}, z: 0}}\n  m_Turn: {{x: {}, y: 1}}\n  m_Children: []\n  m_Father: {{fileID: 0}}", id + 1, if i == 2 { 7 } else { 5 }, if i == 4 { "-0" } else { "0" });
             let _ = writeln!(s, "--- !u!82 &{}\nAudioSource:\n  m_GameObject: {{fileID: {id}}}\n  m_Volume: {volume}\n  Loop: 0", id + 2);
         }
         std::fs::write(dir.join("Assets/s.unity"), s).unwrap();
@@ -988,7 +990,7 @@ mod tests {
         index.refresh();
         let out = odd(&index, "Assets/s.unity", "row*", None).unwrap();
         assert!(out.contains("AudioSource.m_Volume: 1 in 3, but\n  0.5 in Row3 (&30)"), "{out}");
-        assert!(!out.contains("Loop") && out.contains("not compared: Transform.m_LocalPosition.x, Transform.m_RootOrder"), "{out}");
+        assert!(!out.contains("Loop") && !out.contains("m_Turn") && out.contains("not compared: Transform.m_LocalPosition.x, Transform.m_RootOrder"), "{out}");
         assert!(out.contains("Transform.m_LocalPosition.y: 5 in 3, but\n  7 in Row2") && !out.contains("Position.z"), "{out}");
         assert!(odd(&index, "Assets/s.unity", "Row1", None).unwrap_err().contains("At least 3"));
         assert!(fits_name("A/OkBtn/Label", "*Btn/Label") && !fits_name("A/OkBtn/x/Label", "*Btn/Label") && !fits_name("A/Label2", "Label"));
