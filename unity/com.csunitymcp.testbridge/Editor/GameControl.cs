@@ -35,6 +35,8 @@ namespace CSUnityMCP
         [Serializable] class Element
         {
             public string path, kind, label, problem;
+            /// It can be clicked, but not be seen: why.
+            public string unseen;
         }
 
         [Serializable] class Answer
@@ -47,7 +49,7 @@ namespace CSUnityMCP
             public float gameSeconds;
             public List<Element> elements = new List<Element>();
             public string how, text;
-            public List<string> notes = new List<string>(), references = new List<string>();
+            public List<string> notes = new List<string>(), references = new List<string>(), causes = new List<string>();
         }
 
         // Kept in SessionState because statics are lost on a domain reload.
@@ -214,15 +216,37 @@ namespace CSUnityMCP
                     if (string.IsNullOrEmpty(ask.target) ? !Running() : NotOurs())
                         return;
                     cannot = EditorApplication.isPaused ? "The game is paused, so nothing moves." : Pictures.StartFilm(ask.count, ask.seconds,
-                        string.IsNullOrEmpty(ask.target) ? (Func<string>)null : () => Use(new Ask { op = "click", target = ask.target }));
+                        string.IsNullOrEmpty(ask.target) ? (Func<string>)null : () => Use(new Ask { op = "click", target = ask.target }, out _));
                     if (cannot != null)
                         Reply("refused", cannot);
                     else
                         Step = "film";
                     break;
                 case "measure":
-                    var measured = Pictures.Measure(ask.target, PathOf, out cannot);
-                    Reply(cannot == null ? "done" : "refused", cannot ?? "", null, 0, 0, a => a.text = measured);
+                    var causes = new List<string>();
+                    var measured = Pictures.Measure(ask.target, causes, out cannot);
+                    Reply(cannot == null ? "done" : "refused", cannot ?? "", null, 0, 0, a =>
+                    {
+                        a.text = measured;
+                        a.causes = causes;
+                    });
+                    break;
+                case "look":
+                    // Asked again and again while csunitymcp waits. Only looks, so any game will do.
+                    if (!Running())
+                        return;
+                    if (EditorApplication.isPaused)
+                        Reply("refused", "The game is paused, so nothing changes. play_mode resume continues.");
+                    else
+                    {
+                        var not = NotYet(ask.text, ask.target, out var there, out var place);
+                        // The place tells the server whether it still moves.
+                        Reply("done", place, null, 0, 0, a =>
+                        {
+                            a.how = not == null ? "yes" : "no";
+                            a.text = not ?? there;
+                        });
+                    }
                     break;
                 case "quit": Quit(); break;
                 case "ui":
@@ -239,8 +263,8 @@ namespace CSUnityMCP
                 case "click": case "type": case "reveal":
                     if (NotOurs())
                         return;
-                    var problem = Use(ask);
-                    Reply(problem == null ? "done" : "refused", problem ?? "");
+                    var problem = Use(ask, out var remark);
+                    Reply(problem == null ? "done" : "refused", problem ?? "", null, 0, 0, a => a.text = remark);
                     break;
                 case "restore":
                     var refusal = CodeRunner.Obstacle(false, " Nothing was changed.") ?? FileRestorer.Restore(ask.target);
@@ -603,7 +627,7 @@ namespace CSUnityMCP
 
         // ---- UI
 
-        static string PathOf(Transform t)
+        internal static string PathOf(Transform t)
         {
             var path = t.name;
             for (var p = t.parent; p != null; p = p.parent)
@@ -662,9 +686,11 @@ namespace CSUnityMCP
                         kind = m.GetType().Name;
                         break;
                     }
+                var problem = Obstacle(all[i], out var data);
                 list.Add(new Element
                 {
-                    path = names[i], kind = kind, label = LabelOf(all[i]), problem = Obstacle(all[i], out _) ?? "",
+                    path = names[i], kind = kind, label = LabelOf(all[i]), problem = problem ?? "",
+                    unseen = problem == null ? NotSeen(all[i], data)?.Tell(all[i].transform) ?? "" : "",
                 });
             }
             return list;
@@ -685,9 +711,113 @@ namespace CSUnityMCP
             if (hits.Count == 1)
                 return all[hits[0]];
             problem = hits.Count == 0
-                ? $"Nothing clickable is called \"{target}\" right now. ui_action with action=list shows what there is."
+                ? $"Nothing clickable is called \"{target}\" right now. {Hidden(target)}ui_action with action=list shows what there is."
                 : $"\"{target}\" fits several: " + string.Join(", ", hits.ConvertAll(h => names[h]).GetRange(0, Math.Min(hits.Count, 8)));
             return null;
+        }
+
+        /// What is known of an object that cannot be clicked, as one sentence.
+        static string Hidden(string target)
+        {
+            if (string.IsNullOrEmpty(target))
+                return "";
+            foreach (var r in Pictures.Named(target))
+                return Pictures.Unseen(r) is Pictures.Cause cause ? $"{PathOf(r)} is there, but {cause.Tell(r)}. " : $"{PathOf(r)} is there, but it does not react to clicks. ";
+            return "";
+        }
+
+        /// Why something the server waits for is not so yet, or null and what was found.
+        static string NotYet(string until, string target, out string there, out string place)
+        {
+            there = place = "";
+            var lid = default(KeyValuePair<Graphic, Rect>);
+            switch (until)
+            {
+                case "scene":
+                    for (var i = 0; i < SceneManager.sceneCount; i++)
+                    {
+                        var s = SceneManager.GetSceneAt(i);
+                        var name = target.EndsWith(".unity") ? target.Substring(0, target.Length - 6) : target;
+                        if (s.isLoaded && (s.name == name || ("/" + s.path).EndsWith("/" + name + ".unity")))
+                        {
+                            there = s.path;
+                            return null;
+                        }
+                    }
+                    return $"no scene called \"{target}\" is loaded";
+                case "usable":
+                    if (EventSystem.current == null)
+                        return "there is no active EventSystem, so no UI reacts to clicks";
+                    var g = Find(target, out var problem);
+                    if (g == null)
+                        return problem;
+                    there = PathOf(g.transform);
+                    problem = Obstacle(g, out var data);
+                    if (problem != null)
+                        return $"{there} is {problem}";
+                    // What is transparent by its colour may be meant to be, to take clicks unseen.
+                    if (NotSeen(g, data) is Pictures.Cause fade && fade.faded)
+                        return $"{there} cannot be seen yet: {fade.Tell(g.transform)}";
+                    place = Place(g.transform, data.pointerCurrentRaycast.gameObject.GetComponent<Graphic>());
+                    return null;
+                case "text":
+                    foreach (var t in UnityEngine.Object.FindObjectsByType<Graphic>(FindObjectsSortMode.None))
+                    {
+                        var words = t is TMPro.TMP_Text label ? label.text : t is Text plain ? plain.text : null;
+                        if (string.IsNullOrEmpty(words))
+                            continue;
+                        if (words.IndexOf(target, StringComparison.OrdinalIgnoreCase) < 0)
+                        {
+                            // Without the tags for colour and such, as it is read.
+                            words = t is TMPro.TMP_Text tagged && tagged.richText ? tagged.GetParsedText() : "";
+                            if (words.IndexOf(target, StringComparison.OrdinalIgnoreCase) < 0)
+                                continue;
+                        }
+                        var cause = Pictures.Hidden(t.rectTransform, ref lid);
+                        if (cause != null)
+                        {
+                            there = $"{PathOf(t.transform)} has this text, but {cause.Tell(t.transform)}";
+                            continue;
+                        }
+                        there = $"{PathOf(t.transform)}: {words.Trim()}";
+                        return null;
+                    }
+                    return there != "" ? there : $"no text with \"{target}\" is on the screen";
+                case "shown": case "gone":
+                    var why = $"there is no UI object called \"{target}\"";
+                    var parts = 0;
+                    foreach (var r in Pictures.Named(target))
+                    {
+                        if (parts == 0)
+                            why = $"{PathOf(r)} is there, but neither it nor anything in it has a picture or text";
+                        // An object that only holds others is seen when one of these is.
+                        foreach (var part in r.GetComponentsInChildren<Graphic>(true))
+                        {
+                            var hidden = Pictures.Hidden(part.rectTransform, ref lid);
+                            if (hidden == null)
+                            {
+                                there = PathOf(r);
+                                place = Place(r, part);
+                                return until == "shown" ? null : $"{PathOf(part.transform)} is still to be seen";
+                            }
+                            if (parts++ == 0)
+                                why = $"{PathOf(part.transform)} is there, but {hidden.Tell(part.transform)}";
+                        }
+                    }
+                    there = why;
+                    return until == "gone" ? null : why;
+                default: return $"this version of the package cannot wait for \"{until}\"";
+            }
+        }
+
+        /// Where something is, how large, and how strongly drawn: what changes while
+        /// it slides, pops or fades in.
+        static string Place(Transform t, Graphic seen)
+        {
+            var at = Center(t.gameObject);
+            var strength = seen == null ? 1 : seen.color.a * (seen.TryGetComponent(out CanvasRenderer skin) ? skin.GetAlpha() * skin.GetInheritedAlpha() : 1);
+            return string.Join(" ", Array.ConvertAll(new[] { at.x, at.y, t.lossyScale.x, t.lossyScale.y, strength },
+                f => f.ToString("R", System.Globalization.CultureInfo.InvariantCulture)));
         }
 
         static Vector2 Center(GameObject g)
@@ -721,17 +851,91 @@ namespace CSUnityMCP
             data = null;
             var selectable = g.GetComponent<Selectable>();
             if (selectable != null && !selectable.IsInteractable())
-                return "switched off (not interactable)";
+            {
+                var by = selectable.interactable ? Group(g.transform, c => !c.interactable) : null;
+                return by == null ? "switched off (not interactable)" : $"switched off by the CanvasGroup of {PathOf(by)} (not interactable)";
+            }
             data = Point(Center(g));
             var hit = data.pointerCurrentRaycast.gameObject;
-            if (hit == null)
-                return "not visible on screen";
-            var handler = ExecuteEvents.GetEventHandler<IPointerClickHandler>(hit);
-            return handler == g ? null : "covered by " + PathOf(hit.transform);
+            if (hit != null && ExecuteEvents.GetEventHandler<IPointerClickHandler>(hit) == g)
+                // Unity still finds the very centre of what has no area; a finger does not.
+                return Unseen(hit) is Pictures.Cause cause && cause.flat && !Padded(hit) ? "not visible: " + cause.Tell(g.transform) : null;
+            return Missed(g) ?? (hit == null ? "not to be hit at its centre; perhaps only an edge of it is in view" : "covered by " + PathOf(hit.transform));
         }
 
-        static string Use(Ask ask)
+        static Pictures.Cause Unseen(GameObject g) => g.TryGetComponent(out Graphic graphic) ? Pictures.Unseen(graphic.rectTransform) : null;
+
+        /// Why nothing can be seen of an object that takes a click, or null.
+        static Pictures.Cause NotSeen(GameObject g, PointerEventData data)
         {
+            var cause = Unseen(data.pointerCurrentRaycast.gameObject);
+            if (cause != null)
+                foreach (var part in g.GetComponentsInChildren<Graphic>())
+                    if (Pictures.Unseen(part.rectTransform) == null)
+                        return null; // such as the words on a button without a background
+            return cause;
+        }
+
+        /// Takes clicks beyond its own edges, however small it is.
+        static bool Padded(GameObject g)
+        {
+            if (!g.TryGetComponent(out Graphic graphic) || g.transform.lossyScale.x == 0 || g.transform.lossyScale.y == 0)
+                return false;
+            var edge = graphic.raycastPadding; // left, bottom, right, top; negative is outwards
+            var size = graphic.rectTransform.rect.size;
+            return size.x - edge.x - edge.z > 1 && size.y - edge.y - edge.w > 1;
+        }
+
+        /// The nearest object whose CanvasGroup says so for all that is in it.
+        static Transform Group(Transform from, Predicate<CanvasGroup> says)
+        {
+            for (var t = from; t != null; t = t.parent)
+            {
+                if (!t.TryGetComponent(out CanvasGroup group) || !group.enabled)
+                    continue;
+                if (says(group))
+                    return t;
+                if (group.ignoreParentGroups)
+                    break;
+            }
+            return null;
+        }
+
+        /// Why no click reaches an object, apart from others that lie over it; or null.
+        static string Missed(GameObject g)
+        {
+            if (!(g.transform is RectTransform own) || g.GetComponentInParent<Canvas>() == null)
+                return null;
+            // Of the parts that take clicks, one that can be seen speaks for it.
+            Graphic taker = null;
+            Pictures.Cause cause = null;
+            foreach (var part in g.GetComponentsInChildren<Graphic>())
+            {
+                if (!part.raycastTarget || ExecuteEvents.GetEventHandler<IPointerClickHandler>(part.gameObject) != g)
+                    continue;
+                var hidden = Pictures.Unseen(part.rectTransform);
+                if (taker == null || hidden == null)
+                    (taker, cause) = (part, hidden);
+                if (hidden == null)
+                    break;
+            }
+            if (taker == null)
+                cause = Pictures.Unseen(own);
+            if (cause != null)
+                return "not visible: " + cause.Tell(own);
+            if (taker == null)
+                return "deaf to clicks: no picture or text in it has Raycast Target switched on";
+            var group = Group(taker.transform, c => !c.blocksRaycasts);
+            if (group != null)
+                return $"deaf to clicks: the CanvasGroup of {PathOf(group)} lets them through (Blocks Raycasts is off)";
+            var caster = taker.canvas.GetComponent<GraphicRaycaster>();
+            return caster != null && caster.isActiveAndEnabled ? null : $"deaf to clicks: the canvas {PathOf(taker.canvas.transform)} has no active GraphicRaycaster";
+        }
+
+        /// Why it did not work, or null. `remark` tells what a player would not have seen.
+        static string Use(Ask ask, out string remark)
+        {
+            remark = "";
             if (EditorApplication.isPaused)
                 return "The game is paused, so its UI does not react.";
             if (EventSystem.current == null)
@@ -758,6 +962,8 @@ namespace CSUnityMCP
             problem = Obstacle(g, out var data);
             if (problem != null)
                 return $"{PathOf(g.transform)} was not used: {problem}.";
+            if (NotSeen(g, data) is Pictures.Cause cause)
+                remark = "It reacts, but a player cannot see it: " + cause.Tell(g.transform);
             if (ask.op == "click")
             {
                 Click(data.pointerCurrentRaycast.gameObject, data);

@@ -461,37 +461,54 @@ namespace CSUnityMCP
 
         // ---- Real sizes
 
-        static readonly Dictionary<Sprite, Rect> Visible = new Dictionary<Sprite, Rect>();
-
-        /// Sizes of an object and what is in it, or why not in `problem`.
-        internal static string Measure(string target, Func<Transform, string> pathOf, out string problem)
+        /// What of a sprite is not transparent, from 0 to 1, and whether nothing of it is.
+        struct Paint
         {
-            problem = null;
-            Visible.Clear();
+            public Rect part;
+            public bool solid;
+        }
+
+        static readonly Dictionary<Sprite, Paint> Visible = new Dictionary<Sprite, Paint>();
+
+        /// UI objects by path or the end of one; those that are switched on, if there are any.
+        internal static List<RectTransform> Named(string target)
+        {
             var all = new List<KeyValuePair<string, RectTransform>>();
             foreach (var r in UnityEngine.Object.FindObjectsByType<RectTransform>(FindObjectsInactive.Include, FindObjectsSortMode.None))
-                all.Add(new KeyValuePair<string, RectTransform>(pathOf(r), r));
+                all.Add(new KeyValuePair<string, RectTransform>(GameControl.PathOf(r), r));
             var hits = all.FindAll(a => a.Key == target);
             if (hits.Count == 0)
                 hits = all.FindAll(a => ("/" + a.Key).EndsWith("/" + target));
             var on = hits.FindAll(a => a.Value.gameObject.activeInHierarchy);
             if (on.Count > 0)
                 hits = on;
+            hits.Sort((a, b) => string.CompareOrdinal(a.Key, b.Key));
+            return hits.ConvertAll(a => a.Value);
+        }
+
+        /// Sizes of an object and what is in it, or why not in `problem`. `causes`
+        /// tells csunitymcp which stored values keep parts of it from being seen.
+        internal static string Measure(string target, List<string> causes, out string problem)
+        {
+            problem = null;
+            Visible.Clear();
+            // Several of one name, such as the rows of a list, are all of interest.
+            var hits = Named(target);
             if (hits.Count == 0)
             {
                 problem = $"No UI object is called \"{target}\" in the open scenes.";
                 return null;
             }
-            // Several of one name, such as the rows of a list, are all of interest.
-            hits.Sort((a, b) => string.CompareOrdinal(a.Key, b.Key));
             Canvas.ForceUpdateCanvases();
             var text = new StringBuilder("Units: left, top, width x height in the root canvas, from its top left. Pixels: the same in the Game view, "
                 + N(Handles.GetMainGameViewSize().x) + "x" + N(Handles.GetMainGameViewSize().y) + ".\n");
             var lines = 0;
+            var told = new HashSet<string>();
+            var lid = default(KeyValuePair<Graphic, Rect>);
             foreach (var hit in hits)
-                foreach (var r in hit.Value.GetComponentsInChildren<RectTransform>(true))
+                foreach (var r in hit.GetComponentsInChildren<RectTransform>(true))
                     if (++lines <= 80)
-                        Line(r, pathOf(r), text);
+                        Line(r, text, told, causes, ref lid);
             if (lines > 80)
                 text.Append($"... {lines - 80} more; name an object further down\n");
             return text.ToString();
@@ -501,17 +518,28 @@ namespace CSUnityMCP
         static string At(Rect r) => $"{N(r.x)}, {N(r.y)}, {N(r.width)} x {N(r.height)}";
         static string Pair(Vector2 v) => "(" + v.x.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) + ", " + v.y.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) + ")";
 
-        static void Line(RectTransform r, string path, StringBuilder text)
+        static void Line(RectTransform r, StringBuilder text, HashSet<string> told, List<string> causes, ref KeyValuePair<Graphic, Rect> lid)
         {
             var canvas = r.GetComponentInParent<Canvas>(true);
-            text.Append(path).Append(r.gameObject.activeInHierarchy ? "" : "  [off]").Append('\n');
+            text.Append(GameControl.PathOf(r)).Append('\n');
+            var cause = Hidden(r, ref lid);
+            if (cause != null)
+            {
+                // The whole story once; what is in the same object only points at it.
+                var first = told.Add(GameControl.PathOf(cause.at) + cause.text);
+                text.Append("  NOT SEEN: ").Append(cause.Tell(r, first)).Append('\n');
+                if (first && cause.fields.Length > 0 && cause.Stored() is string stored && !causes.Contains(stored))
+                    causes.Add(stored);
+            }
+            else if (r.GetComponentInChildren<Graphic>(true) == null && r.GetComponentInChildren<Renderer>(true) == null)
+                text.Append("  nothing to see: neither it nor anything in it has a picture or text\n");
             if (canvas == null)
             {
-                text.Append("  not in a canvas\n");
+                text.Append("  not in a canvas, so its size is not worked out\n");
                 return;
             }
             var root = canvas.rootCanvas;
-            text.Append($"  units {At(InCanvas(r, r.rect, root))}  pixels {At(InPixels(r, r.rect, root))}  anchors {Pair(r.anchorMin)}-{Pair(r.anchorMax)} pivot {Pair(r.pivot)}\n");
+            text.Append($"  units {At(InCanvas(r, r.rect, root))}  pixels {At(InPixels(r, r.rect, canvas))}  anchors {Pair(r.anchorMin)}-{Pair(r.anchorMax)} pivot {Pair(r.pivot)}\n");
             var image = r.GetComponent<Image>();
             if (image != null && image.sprite != null)
             {
@@ -519,12 +547,13 @@ namespace CSUnityMCP
                 text.Append($"  image {sprite.name}, {N(sprite.rect.width)} x {N(sprite.rect.height)}");
                 if (image.type != Image.Type.Simple)
                     text.Append($", {image.type}; its visible part is not worked out\n");
-                else if (!Bounds(sprite, out var part))
+                else if (!Bounds(sprite, out var paint))
                     text.Append("; its visible part cannot be read\n");
-                else if (part.width <= 0)
+                else if (paint.part.width <= 0)
                     text.Append("; completely transparent\n");
                 else
                 {
+                    var part = paint.part;
                     var drawn = r.rect;
                     if (image.preserveAspect)
                     {
@@ -533,16 +562,412 @@ namespace CSUnityMCP
                         drawn = new Rect(drawn.position + Vector2.Scale(drawn.size - size, r.pivot), size);
                     }
                     var seen = new Rect(drawn.x + part.x * drawn.width, drawn.y + part.y * drawn.height, part.width * drawn.width, part.height * drawn.height);
-                    text.Append($"; visible without its transparent border: units {At(InCanvas(r, seen, root))}  pixels {At(InPixels(r, seen, root))}  ({Mathf.RoundToInt(100 * seen.width / r.rect.width)}% x {Mathf.RoundToInt(100 * seen.height / r.rect.height)}% of the object)\n");
+                    text.Append($"; visible without its transparent border: units {At(InCanvas(r, seen, root))}  pixels {At(InPixels(r, seen, canvas))}  ({Mathf.RoundToInt(100 * seen.width / r.rect.width)}% x {Mathf.RoundToInt(100 * seen.height / r.rect.height)}% of the object)\n");
                 }
             }
             var label = r.GetComponent<TMPro.TMP_Text>();
-            if (label != null && r.gameObject.activeInHierarchy && label.text != "")
+            if (label != null && r.gameObject.activeInHierarchy && label.text != "" && LettersOf(label) > 0)
             {
                 var b = label.textBounds;
                 text.Append($"  text size {N(label.fontSize)}, drawn {N(b.size.x)} x {N(b.size.y)} in its own units{(label.isTextOverflowing ? ", DOES NOT FIT" : "")}\n");
             }
         }
+
+        // ---- Why something cannot be seen
+
+        /// What keeps an object from being seen, and the object that is to blame.
+        internal class Cause
+        {
+            public Transform at;
+            /// Goes on after the name of that object; `more` is left out when it was told before.
+            public string text, more = "";
+            /// The component and the stored fields that hold the cause, if any do.
+            public Component component;
+            public string[] fields = new string[0];
+            /// Has no area, so nobody could hit it either. Or is faded out, which may pass.
+            public bool flat, faded;
+
+            public string Tell(Transform asked, bool all = true) =>
+                (at == asked ? "it " : GameControl.PathOf(at) + " ") + text + (all ? more : "");
+
+            /// Scene, object, component, and each field with its value now.
+            public string Stored()
+            {
+                var o = component != null ? component : (UnityEngine.Object)at.gameObject;
+                var parts = new List<string> { at.gameObject.scene.path, GameControl.PathOf(at), o.GetType().Name };
+                var now = new SerializedObject(o);
+                foreach (var field in fields)
+                    parts.Add(field + "=" + Numbers(now.FindProperty(field)));
+                return string.Join("\t", parts);
+            }
+
+            static string Numbers(SerializedProperty p)
+            {
+                string All(params float[] v) => string.Join(" ", Array.ConvertAll(v, f => f.ToString("R", System.Globalization.CultureInfo.InvariantCulture)));
+                switch (p?.propertyType)
+                {
+                    case SerializedPropertyType.Boolean: return p.boolValue ? "1" : "0";
+                    case SerializedPropertyType.Float: return All(p.floatValue);
+                    case SerializedPropertyType.Vector2: return All(p.vector2Value.x, p.vector2Value.y);
+                    case SerializedPropertyType.Vector3: return All(p.vector3Value.x, p.vector3Value.y, p.vector3Value.z);
+                    case SerializedPropertyType.Color: return All(p.colorValue.r, p.colorValue.g, p.colorValue.b, p.colorValue.a);
+                    default: return "";
+                }
+            }
+        }
+
+        const float Tiny = 0.01f;
+        /// Half of the faintest step a screen can show. Less than this becomes nothing.
+        const float Faint = 0.5f / 255;
+
+        static Cause Is(Transform at, string text, Component component = null, params string[] fields) =>
+            new Cause { at = at, text = text, component = component, fields = fields };
+
+        /// The first thing found that keeps an object from being seen, or null. Only
+        /// looks. Whether something else lies in front of it is up to Hidden.
+        internal static Cause Unseen(RectTransform r) => Unseen(r, out _);
+
+        /// The same, also when another picture is certain to be drawn over all of it.
+        /// `lid` is the picture found last, which often covers the next object as well.
+        internal static Cause Hidden(RectTransform r, ref KeyValuePair<Graphic, Rect> lid) =>
+            Unseen(r, out var seen) ?? (seen.width > 0 && r.TryGetComponent(out Graphic graphic) ? Covered(graphic, seen, ref lid) : null);
+
+        /// `seen`: where in the Game view it is, without what is cut off. Empty when
+        /// that is not known.
+        static Cause Unseen(RectTransform r, out Rect seen)
+        {
+            seen = default;
+            for (Transform t = r; t != null; t = t.parent)
+                if (!t.gameObject.activeSelf)
+                    return Is(t, "is switched off", null, "m_IsActive");
+            var canvas = r.GetComponentInParent<Canvas>();
+            if (canvas == null)
+                return InWorld(r);
+            for (Transform t = r; t != null; t = t.parent)
+            {
+                var drawsItself = t.TryGetComponent(out Canvas c);
+                if (drawsItself && !c.enabled)
+                    return Is(t, "has its Canvas switched off", c, "m_Enabled");
+                // Unity itself sets the scale of the outermost canvas.
+                if ((t.localScale.x == 0 || t.localScale.y == 0) && !(drawsItself && c.isRootCanvas))
+                {
+                    var cause = Is(t, "has scale " + Pair(t.localScale), t, "m_LocalScale");
+                    cause.flat = true;
+                    return cause;
+                }
+            }
+            for (Transform t = r; t != null; t = t.parent)
+            {
+                if (!t.TryGetComponent(out CanvasGroup group) || !group.enabled)
+                    continue;
+                if (group.alpha < Faint)
+                {
+                    var cause = Is(t, "is faded out by its CanvasGroup, whose alpha is 0", group, "m_Alpha");
+                    cause.faded = true;
+                    return cause;
+                }
+                if (group.ignoreParentGroups)
+                    break;
+            }
+            // An object without a picture or text of its own only holds others.
+            if (!r.TryGetComponent(out Graphic graphic))
+                return null;
+            return Unpainted(r, graphic) ?? Outside(r, graphic, canvas, out seen)
+                ?? (EditorApplication.isPlaying && graphic.depth < 0 ? Is(r, "has not been drawn by its canvas yet, for a reason that is not known here") : null);
+        }
+
+        /// The same for what is in no canvas. Only 3D text can be seen there: it has a
+        /// renderer of its own.
+        static Cause InWorld(RectTransform r)
+        {
+            r.TryGetComponent(out Graphic graphic);
+            if (!r.TryGetComponent(out Renderer skin))
+                return graphic == null ? null : Is(r, "is not in a canvas, and nothing else draws it");
+            if (!skin.enabled)
+                return Is(r, $"has its {skin.GetType().Name} switched off", skin, "m_Enabled");
+            var cause = graphic == null ? null : Unpainted(r, graphic);
+            if (cause != null)
+                return cause;
+            foreach (var camera in Camera.allCameras)
+                if (Draws(camera, r.gameObject.layer) && GeometryUtility.TestPlanesAABB(GeometryUtility.CalculateFrustumPlanes(camera), skin.bounds))
+                    return null;
+            return Is(r, "is in the view of no camera that is on");
+        }
+
+        /// Why the picture or text of an object that is switched on shows nothing.
+        static Cause Unpainted(RectTransform r, Graphic graphic)
+        {
+            var kind = graphic.GetType().Name;
+            var label = graphic as TMPro.TMP_Text;
+            var plain = graphic as Text;
+            if (!graphic.enabled)
+                return Is(r, $"has its {kind} switched off", graphic, "m_Enabled");
+            if (label != null && string.IsNullOrWhiteSpace(label.text) || plain != null && string.IsNullOrWhiteSpace(plain.text))
+                return Is(r, "has an empty text", graphic, label != null ? "m_text" : "m_Text");
+            if (graphic.color.a < Faint)
+                return Is(r, $"is completely transparent: the colour of its {kind} has alpha 0", graphic, label != null ? "m_fontColor" : "m_Color");
+            if (Fade(graphic) < Faint)
+            {
+                var cause = Is(r, "was faded out while running, by the colours of its button or by a script");
+                cause.faded = true;
+                return cause;
+            }
+            if (graphic is Image image && image.sprite != null && image.type == Image.Type.Filled && image.fillAmount <= 0)
+                return Is(r, "is an Image that is filled to 0", graphic, "m_FillAmount");
+            if (r.TryGetComponent(out Mask mask) && mask.enabled && !mask.showMaskGraphic)
+                return Is(r, "is only the shape of a mask and not drawn itself");
+            // Text can run over the edges of a flat object, so what counts are its letters.
+            var letters = label != null ? LettersOf(label) : plain != null ? plain.cachedTextGenerator.characterCountVisible : -1;
+            var flat = r.rect.height <= Tiny ? 1 : r.rect.width <= Tiny ? 0 : -1;
+            if (flat >= 0 && letters <= 0)
+                return Flat(r, flat);
+            if ((label != null || plain != null) && letters <= 0)
+                return Is(r, "has a text of which no letter fits into it");
+            return null;
+        }
+
+        /// How strongly a button or a script lets something be drawn just now, from 0 to 1.
+        internal static float Fade(Graphic graphic) => graphic.TryGetComponent(out CanvasRenderer skin) ? skin.GetAlpha() : 1; // 3D text has none
+
+        /// How many letters of a text are drawn.
+        static int LettersOf(TMPro.TMP_Text label)
+        {
+            var info = label.textInfo;
+            var count = 0;
+            for (var i = 0; info != null && i < info.characterCount && i < info.characterInfo.Length; i++)
+                count += info.characterInfo[i].isVisible ? 1 : 0;
+            return count;
+        }
+
+        /// An object without width (axis 0) or height (axis 1).
+        static Cause Flat(RectTransform r, int axis)
+        {
+            // What is stretched over a flat object is flat because of that one.
+            while (r.anchorMax[axis] - r.anchorMin[axis] > 0.0001f && r.parent is RectTransform p && p.rect.size[axis] <= Tiny)
+                r = p;
+            string side = axis == 0 ? "width" : "height", part = axis == 0 ? "x" : "y";
+            var cause = Is(r, $"has {side} {N(r.rect.size[axis])}");
+            cause.flat = true;
+            if (r.drivenByObject is Component driver && driver != null)
+            {
+                cause.more = $", which the {driver.GetType().Name} of {GameControl.PathOf(driver.transform)} gives it";
+                return cause;
+            }
+            float from = r.anchorMin[axis], to = r.anchorMax[axis];
+            cause.more = Mathf.Abs(to - from) < 0.0001f
+                ? $". Both its anchors have {part} {from:0.###}, so its {side} is only m_SizeDelta.{part}, and that is {N(r.sizeDelta[axis])}"
+                : $". m_SizeDelta.{part} is {N(r.sizeDelta[axis])}, which takes away all that its anchors give";
+            cause.component = r;
+            cause.fields = new[] { "m_AnchorMin", "m_AnchorMax", "m_SizeDelta" };
+            return cause;
+        }
+
+        /// Why something that is drawn lands where nobody sees it.
+        static Cause Outside(RectTransform r, Graphic graphic, Canvas canvas, out Rect seen)
+        {
+            seen = default;
+            var root = canvas.rootCanvas;
+            var world = root.renderMode == RenderMode.WorldSpace;
+            var camera = CameraOf(canvas);
+            // A second camera, or one that draws into a texture: nobody knows where on
+            // the screen it ends up.
+            var elsewhere = world && Array.FindAll(Camera.allCameras, c => Draws(c, canvas.gameObject.layer)).Length > 1 || camera != null && camera.targetTexture != null;
+            // The layer of the nearest canvas decides, not that of the object in it.
+            var layer = canvas.gameObject.layer;
+            if (world && (camera == null || !camera.isActiveAndEnabled || !Draws(camera, layer)))
+                return Is(canvas.transform, $"is on the layer {LayerMask.LayerToName(layer)}, which no camera that is on draws", null, "m_Layer");
+            if (camera != null)
+            {
+                for (var t = camera.transform; t != null && !world; t = t.parent)
+                    if (!t.gameObject.activeSelf)
+                        return Is(t, $"is switched off, and with it the camera {camera.name}, which draws the canvas {root.name}", null, "m_IsActive");
+                if (!camera.enabled && !world)
+                    return Is(camera.transform, $"has its Camera switched off, which draws the canvas {root.name}", camera, "m_Enabled");
+                if (!Draws(camera, layer))
+                    return Is(canvas.transform, $"is on the layer {LayerMask.LayerToName(layer)}, which the camera {camera.name} does not draw", null, "m_Layer");
+                float near = float.MaxValue, far = float.MinValue;
+                r.GetWorldCorners(Corners);
+                foreach (var corner in Corners)
+                {
+                    var away = camera.WorldToScreenPoint(corner).z;
+                    near = Mathf.Min(near, away);
+                    far = Mathf.Max(far, away);
+                }
+                if (!(world && elsewhere) && (far < camera.nearClipPlane || near > camera.farClipPlane))
+                {
+                    var cause = Is(world ? r : root.transform, far <= 0 ? $"is behind the camera {camera.name}"
+                        : $"is {N(near)} away from the camera {camera.name}, which only draws from {N(camera.nearClipPlane)} to {N(camera.farClipPlane)}");
+                    if (!world)
+                        (cause.component, cause.fields) = (root, new[] { "m_PlaneDistance" });
+                    return cause;
+                }
+                elsewhere |= near <= 0; // no place on the screen for what is partly behind the camera
+            }
+            var drawn = r.rect;
+            if (graphic is TMPro.TMP_Text label)
+            {
+                var b = label.textBounds;
+                drawn = new Rect(b.min, b.size);
+            }
+            else if (graphic is Text)
+                drawn = new Rect(r.rect.center, Vector2.one); // its letters are not known one by one
+            seen = InPixels(r, drawn, canvas);
+            if ((seen.width <= Tiny || seen.height <= Tiny) && !elsewhere)
+                return Is(r, "covers no pixels, because of the rotation or scale of it or of something it is in");
+            for (Transform t = r; t != null; t = t.parent)
+            {
+                if (t != r && t is RectTransform m && Cuts(m, graphic, out var hole))
+                {
+                    var flat = m.rect.height <= Tiny ? 1 : m.rect.width <= Tiny ? 0 : -1;
+                    if (flat >= 0)
+                    {
+                        var cause = Flat(m, flat);
+                        cause.text += cause.at == m ? ", and it cuts off all that is in it" : $", and so has {m.name}, which cuts off all that is in it";
+                        return cause;
+                    }
+                    // Its shape is made of what it draws, and that is nothing.
+                    if (m.TryGetComponent(out Mask mask) && mask.isActiveAndEnabled && mask.graphic is Graphic shape && shape.isActiveAndEnabled)
+                    {
+                        if (shape.color.a < Faint)
+                            return Is(m, $"has a Mask that hides all that is in it, because the colour of its {shape.GetType().Name} has alpha 0", shape, shape is TMPro.TMP_Text ? "m_fontColor" : "m_Color");
+                        if (Fade(shape) <= 0)
+                            return Is(m, $"has a Mask that hides all that is in it, because its {shape.GetType().Name} was faded out while running");
+                    }
+                    if (!Clip(ref seen, InPixels(m, hole, canvas)) && !elsewhere)
+                        return Is(m, "cuts off what lies outside of it, and this does");
+                }
+                if (t.TryGetComponent(out Canvas c) && c.overrideSorting)
+                    break;
+            }
+            if (elsewhere)
+            {
+                seen = default;
+                return null;
+            }
+            var screen = Handles.GetMainGameViewSize();
+            if (Clip(ref seen, new Rect(0, 0, screen.x, screen.y)))
+                return null;
+            // Moved out together with something it is in?
+            var at = r;
+            for (var p = r.parent as RectTransform; p != null && p != root.transform; p = p.parent as RectTransform)
+            {
+                var place = InPixels(p, p.rect, canvas);
+                if (place.width > Tiny && place.height > Tiny && !Clip(ref place, new Rect(0, 0, screen.x, screen.y)))
+                    at = p;
+            }
+            var off = Is(at, "lies outside the screen", at, "m_AnchoredPosition", "m_AnchorMin", "m_AnchorMax");
+            off.more = $", at pixels {At(InPixels(at, at.rect, canvas))}";
+            return off;
+        }
+
+        /// The part of an object that lets things in it be seen, if it cuts them off at all.
+        static bool Cuts(RectTransform m, Graphic graphic, out Rect hole)
+        {
+            hole = m.rect;
+            if (!(graphic is MaskableGraphic inside) || !inside.maskable)
+                return false;
+            if (m.TryGetComponent(out RectMask2D box) && box.isActiveAndEnabled)
+            {
+                var edge = box.padding; // left, bottom, right, top
+                hole = Rect.MinMaxRect(hole.xMin + edge.x, hole.yMin + edge.y, hole.xMax - edge.z, hole.yMax - edge.w);
+                return true;
+            }
+            return m.TryGetComponent(out Mask mask) && mask.isActiveAndEnabled && mask.graphic != null && mask.graphic.enabled;
+        }
+
+        /// What is drawn over all that would be seen of an object. What lies in the
+        /// object itself does not count.
+        static Cause Covered(Graphic low, Rect seen, ref KeyValuePair<Graphic, Rect> lid)
+        {
+            bool Over(Graphic g, Rect area) => Holds(area, seen) && !g.transform.IsChildOf(low.transform) && Later(g, low);
+            if (lid.Key == null || !Over(lid.Key, lid.Value))
+            {
+                var found = false;
+                foreach (var g in UnityEngine.Object.FindObjectsByType<Graphic>(FindObjectsSortMode.None))
+                    // What is in the world can itself be behind something.
+                    if ((g is Image || g is RawImage) && g.canvas != null && g.canvas.rootCanvas.renderMode != RenderMode.WorldSpace
+                        && Over(g, InPixels(g.rectTransform, g.rectTransform.rect, g.canvas))
+                        && Unseen(g.rectTransform, out var area) == null && Holds(area, seen) && Solid(g))
+                    {
+                        lid = new KeyValuePair<Graphic, Rect>(g, area);
+                        found = true;
+                        break;
+                    }
+                if (!found)
+                    return null;
+            }
+            return Is(lid.Key.transform, "is drawn later and lies over all of it");
+        }
+
+        static bool Holds(Rect a, Rect b) =>
+            a.xMin <= b.xMin + 0.5f && a.yMin <= b.yMin + 0.5f && a.xMax >= b.xMax - 0.5f && a.yMax >= b.yMax - 0.5f;
+
+        /// Whether nothing can be seen through a picture.
+        static bool Solid(Graphic g)
+        {
+            var skin = g.canvasRenderer;
+            if (g.color.a * skin.GetAlpha() * skin.GetInheritedAlpha() < 0.99f || g.material != g.defaultMaterial
+                || Quaternion.Angle(g.transform.rotation, g.canvas.rootCanvas.transform.rotation) > 0.1f)
+                return false;
+            for (var t = g.transform.parent; t != null; t = t.parent)
+                if (t.TryGetComponent(out Mask mask) && mask.isActiveAndEnabled)
+                    return false; // its shape can have any outline
+            if (g is RawImage raw)
+                return raw.texture == null || raw.texture is Texture2D t2
+                    && !UnityEngine.Experimental.Rendering.GraphicsFormatUtility.HasAlphaChannel(t2.graphicsFormat);
+            var image = (Image)g;
+            var sprite = image.overrideSprite;
+            return sprite == null || !image.preserveAspect && image.fillCenter && (image.type != Image.Type.Filled || image.fillAmount >= 1)
+                && Bounds(sprite, out var paint) && paint.solid;
+        }
+
+        /// Whether one is certainly drawn after the other.
+        static bool Later(Graphic a, Graphic b)
+        {
+            Canvas x = Sorted(a.canvas), y = Sorted(b.canvas);
+            if (x == y)
+            {
+                // An object comes before what is in it, and otherwise the order of
+                // the hierarchy counts, below the last object that both are in.
+                Transform s = a.transform, t = b.transform;
+                if (t.IsChildOf(s) || s.IsChildOf(t))
+                    return s != t && s.IsChildOf(t);
+                while (!t.IsChildOf(s.parent))
+                    s = s.parent;
+                while (t.parent != s.parent)
+                    t = t.parent;
+                return s.GetSiblingIndex() > t.GetSiblingIndex();
+            }
+            Camera m = CameraOf(x), n = CameraOf(y);
+            if (m == null != (n == null))
+                return m == null; // what lies over the screen comes after all cameras
+            if (m != n)
+                // A render pipeline can have an order of its own.
+                return m.depth > n.depth && m.targetTexture == null && UnityEngine.Rendering.GraphicsSettings.currentRenderPipeline == null;
+            float Away(Graphic g) => m.WorldToScreenPoint(g.transform.position).z;
+            if (m != null && Away(a) > Away(b) * 1.001f)
+                return false; // something in the world could stand between them
+            if (x.sortingLayerID != y.sortingLayerID)
+                return m != null && SortingLayer.GetLayerValueFromID(x.sortingLayerID) > SortingLayer.GetLayerValueFromID(y.sortingLayerID);
+            return x.sortingOrder > y.sortingOrder;
+        }
+
+        /// The canvas that decides when something is drawn.
+        static Canvas Sorted(Canvas c)
+        {
+            while (!c.isRootCanvas && !c.overrideSorting && c.transform.parent.GetComponentInParent<Canvas>() is Canvas above && above != null)
+                c = above;
+            return c;
+        }
+
+        /// Leaves only what both have in common. False: nothing.
+        static bool Clip(ref Rect a, Rect b)
+        {
+            a = Rect.MinMaxRect(Mathf.Max(a.xMin, b.xMin), Mathf.Max(a.yMin, b.yMin), Mathf.Min(a.xMax, b.xMax), Mathf.Min(a.yMax, b.yMax));
+            return a.width > Tiny && a.height > Tiny;
+        }
+
+        // ----
 
         static Rect Around(RectTransform r, Rect local, Func<Vector3, Vector2> to)
         {
@@ -563,19 +988,35 @@ namespace CSUnityMCP
             return new Rect(a.x - whole.xMin, whole.yMax - a.yMax, a.width, a.height);
         }
 
-        static Rect InPixels(RectTransform r, Rect local, Canvas root)
+        static readonly Vector3[] Corners = new Vector3[4];
+
+        static bool Draws(Camera camera, int layer) => (camera.cullingMask & 1 << layer) != 0;
+
+        /// The camera that draws a canvas; null for one that lies over the screen.
+        static Camera CameraOf(Canvas canvas)
         {
+            var root = canvas.rootCanvas;
             // Without its camera, a canvas for a camera is drawn as an overlay.
-            var camera = root.renderMode == RenderMode.ScreenSpaceOverlay ? null
-                : root.worldCamera != null || root.renderMode != RenderMode.WorldSpace ? root.worldCamera : Camera.main;
+            if (root.renderMode != RenderMode.WorldSpace)
+                return root.renderMode == RenderMode.ScreenSpaceOverlay ? null : root.worldCamera;
+            // In the world, every camera draws what is on its layers. The one that the
+            // canvas names is only for clicks.
+            var named = root.worldCamera != null ? root.worldCamera : Camera.main;
+            if (named != null && named.isActiveAndEnabled && Draws(named, canvas.gameObject.layer))
+                return named;
+            return Array.Find(Camera.allCameras, c => Draws(c, canvas.gameObject.layer)) ?? named;
+        }
+
+        static Rect InPixels(RectTransform r, Rect local, Canvas canvas)
+        {
+            var camera = CameraOf(canvas);
             var a = Around(r, local, p => RectTransformUtility.WorldToScreenPoint(camera, p));
             return new Rect(a.x, Handles.GetMainGameViewSize().y - a.yMax, a.width, a.height);
         }
 
-        /// The part of the sprite that is not transparent, from 0 to 1.
-        static bool Bounds(Sprite sprite, out Rect part)
+        static bool Bounds(Sprite sprite, out Paint paint)
         {
-            if (Visible.TryGetValue(sprite, out part))
+            if (Visible.TryGetValue(sprite, out paint))
                 return true;
             Rect inside;
             Vector2 offset;
@@ -609,7 +1050,10 @@ namespace CSUnityMCP
             RenderTexture.ReleaseTemporary(target);
             var pixels = picture.GetPixels32();
             int w = picture.width, h = picture.height, left = w, right = -1, bottom = h, top = -1;
+            var solid = true;
             for (var i = 0; i < pixels.Length; i++)
+            {
+                solid &= pixels[i].a >= 250;
                 if (pixels[i].a > 12)
                 {
                     left = Mathf.Min(left, i % w);
@@ -617,10 +1061,12 @@ namespace CSUnityMCP
                     bottom = Mathf.Min(bottom, i / w);
                     top = Mathf.Max(top, i / w);
                 }
+            }
             UnityEngine.Object.DestroyImmediate(picture);
             var size = sprite.rect.size;
-            part = right < 0 ? default : new Rect((offset.x + left) / size.x, (offset.y + bottom) / size.y, (right - left + 1) / size.x, (top - bottom + 1) / size.y);
-            Visible[sprite] = part;
+            var part = right < 0 ? default : new Rect((offset.x + left) / size.x, (offset.y + bottom) / size.y, (right - left + 1) / size.x, (top - bottom + 1) / size.y);
+            // A border that was cut away when it was packed is transparent too.
+            Visible[sprite] = paint = new Paint { part = part, solid = solid && part.width > 0.999f && part.height > 0.999f };
             return true;
         }
     }

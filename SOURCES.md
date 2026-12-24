@@ -3,6 +3,9 @@
 งานนี้ไม่ได้เปิด ค้น หรืออ้างอิง Unity MCP ตัวอื่น ชื่อ tool และข้อความทั้งหมดคิดใหม่จากงานที่ผู้ใช้ต้องทำ
 เคยรัน MCP ตัวอื่นเพื่อเทียบความเร็วเท่านั้น โดยดูแค่ผลถูกผิด เวลา token และค่าใช้จ่าย ไม่ได้ดูโค้ดหรือรายชื่อ tool
 
+โจทย์ของ 0.6.0 (ค่าต้นทางของ override, การรอในเกม และเหตุที่มองไม่เห็น UI) มาจากรายการสิ่งที่ยังขาด ซึ่งผู้ใช้คนหนึ่งเขียนให้
+ใช้เฉพาะโจทย์ ชื่อ tool, parameter, ข้อความ และวิธีทำคิดเอง
+
 ## เอกสารทางการ
 | เรื่อง | แหล่ง |
 |---|---|
@@ -15,6 +18,8 @@
 | การถามผู้ใช้ก่อนเขียน (MCP elicitation) | สเปก MCP ข้างบน และโค้ดของ `rmcp` 3.17 |
 | Unity API ที่ใช้เขียนไฟล์ขณะเปิดอยู่: `AssetDatabase.ImportAsset`, `EditorSceneManager.OpenScene`, `PrefabStageUtility`, `EditorUtility.IsDirty` | ทดลองจริงกับ Unity 6000.5.6f1 |
 | Unity API ของการเล่นเกม: `EditorApplication.EnterPlaymode`, `EditorSceneManager.playModeStartScene`, `ScreenCapture.CaptureScreenshot`, `Application.logMessageReceivedThreaded`, `CompilationPipeline.assemblyCompilationFinished`, `EventSystem.RaycastAll`, `ExecuteEvents` | ทดลองจริงกับ Unity 6000.5.6f1 |
+| Unity: override ที่ Unity ใส่ให้เองบน root ของ prefab ที่วาง (`PrefabUtility.IsDefaultOverride`) | https://docs.unity.com/en-us/engine/6000.5/script-reference/unityeditor/prefabutility/isdefaultoverride |
+| Unity: เหตุที่ UI ไม่ถูกวาด (`CanvasGroup`, `CanvasRenderer`, `RectTransform.drivenByObject`) | https://docs.unity.com/en-us/engine/6000.5/script-reference/unityengine/canvasgroup และหน้า `canvasrenderer`, `recttransform` ที่เดียวกัน แล้วทดลองจริง |
 | หน้าต่างของ Unity ที่ MCP เปิดเอง: `EnumWindows`, `GetWindowThreadProcessId`, `IsWindowVisible`, `IsIconic`, `GetWindowLongW`, `ShowWindowAsync` | เอกสาร Win32 ของ Microsoft และทดลองจริง |
 | รันโค้ด C#: ตัวเลือกของ `csc` (Roslyn ที่มากับ Unity), `Assembly.Load`, `Thread.Abort`, `EditorSceneManager.RestoreSceneManagerSetup` | เอกสาร Microsoft และ Unity และทดลองจริงกับ Unity 6000.5.6f1 |
 | คืนไฟล์ที่โค้ดแก้: `git status --porcelain -z`, `git cat-file --filters`, `--no-optional-locks` | เอกสาร git และทดลองจริง |
@@ -63,6 +68,26 @@
 - `EditorJsonUtility.ToJson` ยังแสดง GUID ของ asset ที่หายไปแล้ว จึงแยกจากช่องที่ถูกล้างได้
 - สคริปต์ที่เขียนค่าใน `OnValidate` เปลี่ยน prefab ในหน่วยความจำตอนโหลดโดยไม่ติดธง แต่ติดธงหลังโหลดสคริปต์ใหม่ ถ้าเป็น prefab ซ้อน ธงติดที่ object ชนิด `UnityEngine.Object` ซึ่งเก็บ override (`PrefabInstance`)
 - `AssetDatabase.SaveAssetIfDirty` เรียก `AssetModificationProcessor.OnWillSaveAssets` ก่อนเขียนไฟล์
+
+การถอด override (0.6.0) เทียบกับ `PrefabUtility.RevertPropertyOverride` แล้ว save ในโปรเจกต์ทดลอง:
+- ไฟล์ตรงกันทุก byte 140 จาก 142 กรณี อีก 2 กรณีเป็นการถอดเลขตัวเดียวของ `m_LocalRotation` ซึ่ง Unity ปรับเลขทั้งสี่ใหม่ จึงให้ถอดทั้งก้อนเท่านั้น
+- Unity ลบเฉพาะบรรทัดของ override นั้น ถอดได้แม้เป็นตัวที่ Unity ใส่ให้เอง และไม่เขียนกลับเมื่อ save ครั้งต่อไป เมื่อไม่เหลือสักตัวจะเขียน `m_Modifications: []`
+- Revert ทั้ง list คือถอดทั้งจำนวนช่องและ override ของทุกช่อง
+- ลองเตรียมถอดในหน่วยความจำกับไฟล์ของเกมจริง 5,368 จุด (ไม่เขียนไฟล์) เตรียมได้ 4,019 จุด ที่เหลือปฏิเสธพร้อมเหตุผล
+
+สอง session ถาม Unity ตัวเดียวกันพร้อมกัน (0.6.0): วางไฟล์คำขอด้วย hard link ซึ่งไม่ทับไฟล์ที่มีอยู่ และรอคิวได้ 3 วินาที ลองสลับกัน 40 ครั้ง ได้คำตอบครบ
+
+เหตุที่มองไม่เห็น UI (0.6.0) ดูจากภาพที่ Unity วาดจริง:
+- Canvas ที่อยู่ใต้ Canvas ที่ปิดอยู่ ไม่ถูกวาด
+- ของใต้ `CanvasGroup` ที่ alpha 0 ไม่ถูกวาด แม้มี Canvas ของตัวเอง ยกเว้นมี `CanvasGroup` ที่เปิด `ignoreParentGroups` ซึ่งยังถูกวาด ต่างจากที่เอกสารเขียน
+- `CanvasGroup` ที่ปิดอยู่ไม่มีผล
+- กล้องดู layer ของ Canvas ที่ใกล้ที่สุด ไม่ใช่ของแต่ละชิ้นใน Canvas และไม่ใช่ของ Canvas ตัวนอก
+- Canvas ของกล้องไม่ถูกวาดเมื่อกล้องนั้นปิดอยู่ หรือเมื่อ plane distance อยู่นอกช่วง near ถึง far ของกล้อง
+- Canvas แบบ World Space ถูกวาดโดยทุกกล้องที่เปิดอยู่และเห็น layer ของมัน ไม่ใช่เฉพาะกล้องที่ตั้งไว้ใน Canvas
+- `Mask` ที่ภาพของมันมี alpha 0 ซ่อนทุกอย่างข้างใน แต่ alpha 1/255 ไม่ซ่อน
+- `Renderer.isVisible` เป็น true ใน editor ได้ แม้ไม่มีกล้องของเกมเห็น จึงเทียบกับมุมมองของกล้องเอง
+- ข้อความที่กรอบสูง 0 ไม่ถูกวาดเมื่อตั้งให้ตัดส่วนเกิน แต่ยังถูกวาดเมื่อตั้งให้ล้นได้
+- raycast ของ uGUI ยังโดนจุดกึ่งกลางของชิ้นที่กว้างหรือสูง 0 หรือ scale 0 และโดนของที่ `CanvasGroup` จางจนมองไม่เห็น
 
 ไม่ได้เทียบ: ParticleSystem, ไฟล์ `.asset`, prefab ของ asset สำเร็จรูป, และช่องที่มีเพียงฝั่งเดียว
 เช่นช่องที่เพิ่มใน script แล้วแต่ยังไม่เคย save ลงไฟล์ ซึ่ง MCP ไม่แสดง

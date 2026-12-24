@@ -54,10 +54,14 @@ struct ValuesArgs {
     object: Option<String>,
     /// Only this component, by type or script name, such as Image or PlayerHealth.
     component: Option<String>,
-    /// Only this field, such as m_Color.r or rewards[2].amount.
+    /// Only this field, such as m_Color.r or rewards[2].amount. For an object of a nested prefab this also tells
+    /// which prefabs set it, and to what.
     field: Option<String>,
     /// List elements to show per list. Default 10.
     max_items: Option<usize>,
+    /// true: instead list every value that this file overrides on its nested prefabs, on the object and all below it,
+    /// next to what the nested prefab holds. Default object: the whole file.
+    overrides: Option<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -154,7 +158,30 @@ struct ChangeArg {
     /// {"object": "Root/Child", "component": "Button"} in the same file, or null to clear it.
     /// A whole group at once: {"x": 1, "y": 2}, which may name only some of its values, or [1, 2] with all of them.
     /// A colour also takes "#RRGGBB", which leaves alpha as it is, or "#RRGGBBAA".
-    value: serde_json::Value,
+    #[serde(default, deserialize_with = "given")]
+    // Leaving it out does not mean null.
+    #[schemars(transform = |s: &mut schemars::Schema| { s.remove("default"); })]
+    value: Option<serde_json::Value>,
+    /// true, instead of value: remove what this file overrides in the field, such as m_AnchorMin or a whole list, so
+    /// that the nested prefab's own value holds again. component_values with overrides=true lists the candidates.
+    drop_override: Option<bool>,
+}
+
+/// Tells null, which clears a reference, from no value at all.
+fn given<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(d).map(Some)
+}
+
+impl ChangeArg {
+    fn change(self) -> Result<Change, String> {
+        let value = match (self.value, self.drop_override == Some(true)) {
+            (None | Some(serde_json::Value::Null), true) => None,
+            (Some(_), true) => return Err(format!("{}: give value or drop_override, not both.", self.field)),
+            (None, false) => return Err(format!("{} needs a value, or drop_override=true to go back to what the nested prefab holds.", self.field)),
+            (v, false) => v,
+        };
+        Ok(Change { object: self.object, component: self.component, field: self.field, value })
+    }
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -236,6 +263,30 @@ struct PictureArgs {
     click: Option<String>,
 }
 
+#[derive(Clone, Copy, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum Until {
+    /// The target can be clicked: it is there, nothing covers it, and it no longer moves.
+    Usable,
+    /// The target is to be seen, whether it can be clicked or not.
+    Shown,
+    /// The target is not to be seen any more, such as a loading screen.
+    Gone,
+    /// The target is a text, or part of one, and is to be seen somewhere.
+    Text,
+    /// The target is a scene, by path or name, and is loaded.
+    Scene,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct WaitArgs {
+    until: Until,
+    /// For usable: as in ui_action. For shown and gone: the path of any UI object, or the end of it.
+    target: String,
+    /// Give up after this long. Default 60, at most 600.
+    seconds: Option<u64>,
+}
+
 #[derive(Deserialize, schemars::JsonSchema)]
 struct OddArgs {
     /// Prefab or scene: path, unique file name, or GUID.
@@ -257,7 +308,8 @@ enum UiAct {
     /// Scroll a list until the target is in view.
     Reveal,
     /// Real position and size of a UI object and all in it, in canvas units and pixels, with anchors, and for
-    /// images the part without transparent border. Works outside Play Mode too. target is any object, not only clickable ones.
+    /// images the part without transparent border. Says why something cannot be seen, which object is to blame, and
+    /// in which file that is stored. Works outside Play Mode too. target is any object, not only clickable ones.
     Measure,
 }
 
@@ -387,7 +439,7 @@ impl Server {
             let history = History::new(&root);
             let n = history.add(&path, &before, &after)?;
             match edit::store(&root, &path, &before, &after) {
-                Ok(how) => Ok(format!("Change {n} written to {path}. {how}\nchange_undo with change={n} puts it back.")),
+                Ok(how) => Ok(format!("Change {n} written to {path} in {}. {how}\nchange_undo with change={n} puts it back.", root.display())),
                 Err(e) => {
                     if std::fs::read(root.join(&path)).is_ok_and(|b| b == before) {
                         history.remove(n);
@@ -424,9 +476,12 @@ impl Server {
         self.ask(move |ix| query::outline(ix, &a.asset, a.under.as_deref(), a.depth.unwrap_or(4), &page(a.offset, a.limit, 80))).await
     }
 
-    #[tool(description = "Show the stored values of components on one object, or of a material, ScriptableObject or other text asset. References appear as names and paths. Values changed by a prefab override are marked *.", annotations(read_only_hint = true))]
+    #[tool(description = "Show the stored values of components on one object, or of a material, ScriptableObject or other text asset. References appear as names and paths. Values this file overrides on a nested prefab are marked *, with what the prefab holds.", annotations(read_only_hint = true))]
     async fn component_values(&self, Parameters(a): Parameters<ValuesArgs>) -> Reply {
         self.ask(move |ix| {
+            if a.overrides == Some(true) {
+                return query::overridden(ix, &a.asset, a.object.as_deref(), a.component.as_deref(), a.field.as_deref());
+            }
             query::values(ix, &a.asset, a.object.as_deref(), a.component.as_deref(), a.field.as_deref(), a.max_items.unwrap_or(10))
         })
         .await
@@ -485,18 +540,14 @@ impl Server {
         Self::wait(job, 25).await
     }
 
-    #[tool(description = "Prepare changes to stored values in one prefab, scene, material or .asset file and show exactly which lines would change. Writes nothing. Changes on objects of a nested prefab become overrides in this file.", annotations(read_only_hint = true))]
+    #[tool(description = "Prepare changes to stored values in one prefab, scene, material or .asset file and show exactly which lines would change. Writes nothing. Changes on objects of a nested prefab become overrides in this file; drop_override removes such overrides.", annotations(read_only_hint = true))]
     async fn change_preview(&self, Parameters(a): Parameters<PreviewArgs>) -> Reply {
-        let previews = self.previews.clone();
+        let (previews, root) = (self.previews.clone(), self.root.clone());
         self.ask(move |ix| {
-            let list: Vec<Change> = a
-                .changes
-                .into_iter()
-                .map(|c| Change { object: c.object, component: c.component, field: c.field, value: c.value })
-                .collect();
+            let list = a.changes.into_iter().map(ChangeArg::change).collect::<Result<Vec<Change>, String>>()?;
             let plan = edit::plan(ix, &a.asset, &list)?;
             let mut all = previews.lock().unwrap_or_else(|e| e.into_inner());
-            let text = format!("Preview {}. Nothing has been written.\n{}If you are going to ask the user, show them every change listed here first, because the question has room for only a few.", all.len() + 1, plan.report);
+            let text = format!("Preview {} for {}. Nothing has been written.\n{}If you are going to ask the user, show them every change listed here first, because the question has room for only a few.", all.len() + 1, root.display(), plan.report);
             all.push(Some(plan));
             // Each holds the whole file twice.
             if let Some(old) = all.len().checked_sub(6) {
@@ -513,8 +564,10 @@ impl Server {
         let slot = a.preview.wrapping_sub(1);
         let plan = self.previews.lock().unwrap_or_else(|e| e.into_inner()).get(slot).cloned().flatten();
         let plan = plan.ok_or(format!("There is no open preview {}. Use change_preview first.", a.preview))?;
+        let what = if plan.items.len() == 1 { "this change".into() } else { format!("{} changes", plan.items.len()) };
+        let question = edit::question(&format!("Write {what} to {} in {}?", plan.path, self.root.display()), &plan.items);
         if let Some(asker) = asker
-            && let Some(ask) = self.approved(asker, format!("apply {}", a.preview), edit::question(&format!("Write {} to {}?", if plan.items.len() == 1 { "this change".into() } else { format!("{} changes", plan.items.len()) }, plan.path), &plan.items)).await? {
+            && let Some(ask) = self.approved(asker, format!("apply {}", a.preview), question).await? {
             return Ok(ask.into());
         }
         let done = self.write(plan.path, plan.before, plan.after).await?;
@@ -527,7 +580,7 @@ impl Server {
         let asker = a.ask_user.then_some(Asker { context, state, replies });
         if let Some((n, items)) = History::new(&self.root).get_all(a.change)? {
             let list = undo::describe(&items);
-            let question = edit::question(&format!("Undo change {n}, made by C# code, in {} files?", items.len()), &list);
+            let question = edit::question(&format!("Undo change {n}, made by C# code, in {} files of {}?", items.len(), self.root.display()), &list);
             if let Some(asker) = asker
                 && let Some(ask) = self.approved(asker, format!("undo {n}"), question).await? {
                 return Ok(ask.into());
@@ -548,7 +601,7 @@ impl Server {
         if std::fs::read(self.root.join(&path)).map_err(|e| format!("cannot open {path}: {e}"))? != after {
             return Err(format!("{path} is no longer as change {n} left it, so it was not touched."));
         }
-        let question = edit::question(&format!("Undo change {n} in {path}?"), &edit::differences(&after, &before));
+        let question = edit::question(&format!("Undo change {n} in {path} of {}?", self.root.display()), &edit::differences(&after, &before));
         if let Some(asker) = asker
             && let Some(ask) = self.approved(asker, format!("undo {n}"), question).await? {
             return Ok(ask.into());
@@ -633,13 +686,15 @@ impl Server {
         Ok(CallToolResult::success(vec![ContentBlock::text(text), ContentBlock::image(data, "image/jpeg")]).into())
     }
 
-    #[tool(description = "Use the running game's UI: list what can be clicked, click, type into a field, scroll something into view, or measure objects. In a game the user started, only when they agree, see ask_user. Never click something that buys, spends, sends, deletes or cannot be undone unless the user named that very action. A general request such as trying every button does not cover it: skip those, and ask the user about them at the end.")]
+    #[tool(description = "Use the running game's UI: list what can be clicked, click, type into a field, scroll something into view, or measure an object and find out why it cannot be seen. In a game the user started, only when they agree, see ask_user. Never click something that buys, spends, sends, deletes or cannot be undone unless the user named that very action. A general request such as trying every button does not cover it: skip those, and ask the user about them at the end.")]
     async fn ui_action(&self, context: RequestContext<RoleServer>, RequestState(state): RequestState, InputResponses(replies): InputResponses, Parameters(a): Parameters<UiArgs>) -> Asked {
         let op = match a.action {
             UiAct::List => return Ok(said(self.unity(move |root| game::elements(root, a.target.as_deref())).await?)),
             UiAct::Measure => {
                 let target = a.target.ok_or("measure needs a target, such as Panel/Icon.")?;
-                return Ok(said(self.unity(move |root| game::measure(root, &target)).await?));
+                let (text, causes) = self.unity(move |root| game::measure(root, &target)).await?;
+                let stored = if causes.is_empty() { String::new() } else { self.ask(move |ix| Ok(query::behind(ix, &causes))).await? };
+                return Ok(said(text + &stored));
             }
             UiAct::Click => "click",
             UiAct::Type => "type",
@@ -663,6 +718,23 @@ impl Server {
         }
         let theirs = a.ask_user.is_some();
         Ok(said(self.unity(move |root| game::act(root, op, a.target, a.text, at, theirs)).await?))
+    }
+
+    #[tool(description = "Wait until something is so in the running game, then go on at once: a button can be used, a loading screen is gone, a text appears, a scene is loaded. Better than guessing seconds. Tells what stands in the way when it takes too long. Only looks, so a game the user started may be waited for too.", annotations(read_only_hint = true))]
+    async fn game_wait(&self, Parameters(a): Parameters<WaitArgs>) -> Reply {
+        let until = match a.until {
+            Until::Usable => "usable",
+            Until::Shown => "shown",
+            Until::Gone => "gone",
+            Until::Text => "text",
+            Until::Scene => "scene",
+        };
+        if a.target.trim().is_empty() {
+            return Err("target says what to wait for, such as Panel/PlayButton.".into());
+        }
+        let (root, limit) = (self.root.clone(), Duration::from_secs(a.seconds.unwrap_or(60).clamp(1, 600)));
+        let job = self.jobs.start("waiting for the game", move |j| game::wait(j, &root, until, a.target.trim(), limit))?;
+        Self::wait(job, 45).await
     }
 
     #[tool(description = "Run C# inside the Unity editor, for what no other tool here does: look something up, create or change objects and assets, or inspect and drive the running game started with play_mode. Prefer the other tools where they fit. Opens Unity minimised if the project is closed. While the user has unsaved work or plays a game they started, it needs beside_user. The code can do anything on this computer, and change_undo puts back only files in Assets: keep to the project, never delete files, use the network or show dialogs unless the user asked for that. Scene changes are kept only if the code saves them (EditorSceneManager.SaveOpenScenes), assets with AssetDatabase.SaveAssets. Tells which project files changed.")]
@@ -689,7 +761,7 @@ impl Server {
                 let what = if risky.is_empty() { "You have unsaved work, which stays as it is" } else { "THIS CAN SAVE OR LOSE your unsaved work" };
                 near.push_str(&format!(" {what}: {}.", flat(&now.unsaved, 160)));
             }
-            let question = format!("Run C# code in Unity? {}{near}\nThe code, {} lines: {}", flat(&a.purpose, 160), a.code.trim().lines().count(), flat(&a.code, 400));
+            let question = format!("Run C# code in Unity, project {}? {}{near}\nThe code, {} lines: {}", self.root.display(), flat(&a.purpose, 160), a.code.trim().lines().count(), flat(&a.code, 400));
             if let Some(ask) = self.approved(Asker { context, state, replies }, format!("run {}", a.code), question).await? {
                 return Ok(ask.into());
             }
@@ -700,12 +772,12 @@ impl Server {
         Ok(said(Self::wait(job, 45).await?))
     }
 
-    #[tool(description = "See how a compile or test job is going, or get its result.", annotations(read_only_hint = true))]
+    #[tool(description = "See how a job is going, such as a compile, tests or waiting for the game, or get its result.", annotations(read_only_hint = true))]
     async fn job_status(&self, Parameters(a): Parameters<JobArgs>) -> Reply {
         Self::wait(self.jobs.get(a.job)?, a.wait_seconds.unwrap_or(20).min(50)).await
     }
 
-    #[tool(description = "Stop a running job: a compile, tests, or the start of the game. A Unity editor the user opened is never closed.")]
+    #[tool(description = "Stop a running job: a compile, tests, the start of the game, or waiting for something in it. A Unity editor the user opened is never closed.")]
     async fn job_cancel(&self, Parameters(a): Parameters<CancelArgs>) -> Reply {
         let jobs = self.jobs.clone();
         tokio::task::spawn_blocking(move || jobs.cancel(a.job)).await.map_err(|e| e.to_string())?
@@ -716,7 +788,7 @@ impl Server {
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
         let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(format!(
-            "Reads and tests the Unity project at {}, and changes stored values. Afterwards tell the user what was changed. When a change is refused, tell the user; never edit the asset file directly instead. It can also play the game: play_mode, then game_screenshot, ui_action and console_log to check your work, and play_mode stop when done. run_csharp does in the editor what the other tools cannot.",
+            "Reads and tests the Unity project at {}, and changes stored values. Afterwards tell the user what was changed. When a change is refused, tell the user; never edit the asset file directly instead. It can also play the game: play_mode, then ui_action, game_wait, game_screenshot and console_log to check your work, and play_mode stop when done. run_csharp does in the editor what the other tools cannot.",
             self.root.display()
         ));
         info.server_info = Implementation::new("csunitymcp", env!("CARGO_PKG_VERSION"));

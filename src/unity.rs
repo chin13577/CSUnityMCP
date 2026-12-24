@@ -215,15 +215,30 @@ impl Bridge {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         let id = format!("{}-{}", std::process::id(), now.as_nanos());
         let file = self.dir.join(ask);
-        if file.exists() {
-            return Err(Miss::Busy);
-        }
         body["id"] = id.clone().into();
         // The add-on tells when it is of another version.
         body["server"] = env!("CARGO_PKG_VERSION").into();
         body["timeMs"] = (now.as_millis() as u64).into();
         let tmp = self.dir.join(format!("{id}.tmp"));
-        std::fs::write(&tmp, body.to_string()).and_then(|_| std::fs::rename(&tmp, &file)).map_err(|e| Miss::Failed(e.to_string()))?;
+        std::fs::write(&tmp, body.to_string()).map_err(|e| Miss::Failed(e.to_string()))?;
+        let begun = Instant::now();
+        // Another session may just be asking too. Its request is picked up within a
+        // moment, and a link, unlike a move, never takes its place.
+        let put = loop {
+            match std::fs::hard_link(&tmp, &file) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists || file.exists() => {
+                    if stop() || begun.elapsed() > Duration::from_secs(3) {
+                        break Err(Miss::Busy);
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                // Some drives have no links.
+                Err(_) => break std::fs::rename(&tmp, &file).map_err(|e| Miss::Failed(e.to_string())),
+                Ok(()) => break Ok(()),
+            }
+        };
+        let _ = std::fs::remove_file(&tmp);
+        put?;
         let begun = Instant::now();
         let mut taken = false;
         let mut looked = Instant::now();
@@ -241,7 +256,7 @@ impl Bridge {
             }
             taken |= !file.exists();
             // Withdrawing works only while Unity has not picked it up.
-            if !taken && (stop() || begun.elapsed() > Duration::from_secs(20)) {
+            if !taken && (stop() || begun.elapsed() > finish.min(Duration::from_secs(20))) {
                 if std::fs::remove_file(&file).is_ok() {
                     return Err(Miss::Withdrawn);
                 }
@@ -309,5 +324,39 @@ mod tests {
         std::fs::write(d.join("Library/EditorInstance.json"), format!("{{\"process_id\": {}}}", std::process::id())).unwrap();
         assert_eq!(state(&d).unwrap(), State::Closed);
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn requests_of_two_sessions_do_not_collide() {
+        let dir = std::env::temp_dir().join(format!("csum-turns-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (bridge, file) = (Bridge { dir: dir.clone() }, dir.join("ask.json"));
+        let ask = |finish, stop: &dyn Fn() -> bool| {
+            bridge.exchange::<serde_json::Value>(std::process::id(), "ask.json", "answer.json", serde_json::json!({"op": "look"}), Duration::from_millis(finish), stop)
+        };
+        // The other session's request is still there when ours comes.
+        std::fs::write(&file, "other").unwrap();
+        let (seen, answers) = (file.clone(), dir.join("answer.json"));
+        let unity = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            let first = std::fs::read_to_string(&seen).unwrap();
+            std::fs::remove_file(&seen).unwrap();
+            while !seen.exists() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let ours: serde_json::Value = serde_json::from_slice(&std::fs::read(&seen).unwrap()).unwrap();
+            std::fs::remove_file(&seen).unwrap();
+            std::fs::write(answers, serde_json::json!({"id": ours["id"], "did": ours["op"]}).to_string()).unwrap();
+            first
+        });
+        assert_eq!(ask(5000, &|| false).unwrap()["did"], "look");
+        assert_eq!(unity.join().unwrap(), "other");
+        // One that nobody picks up is taken back, and nothing is left behind.
+        assert!(matches!(ask(100, &|| false), Err(Miss::Withdrawn)));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::write(&file, "other").unwrap();
+        assert!(matches!(ask(5000, &|| true), Err(Miss::Busy)));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "other");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

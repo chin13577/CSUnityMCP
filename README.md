@@ -10,7 +10,7 @@ You need Windows, Unity 6 (tested with 6000.5), [git](https://git-scm.com/downlo
 
 1. Add this line to `dependencies` in `Packages/manifest.json`, then switch to Unity and let it load the package:
    ```json
-   "com.csunitymcp.testbridge": "https://github.com/chin13577/CSUnityMCP.git?path=/unity/com.csunitymcp.testbridge#v0.5.2",
+   "com.csunitymcp.testbridge": "https://github.com/chin13577/CSUnityMCP.git?path=/unity/com.csunitymcp.testbridge#v0.6.0",
    ```
 2. In Unity, open `Window > CSUnityMCP` and click **Install server**.
 3. Click **Copy MCP settings for this project** and paste the result into `.mcp.json` in the project folder.
@@ -39,22 +39,23 @@ Remove `csunitymcp` from `.mcp.json`, remove the `com.csunitymcp.testbridge` lin
 | Name | What it does |
 |---|---|
 | `asset_outline` | Shows the structure of a prefab or scene |
-| `component_values` | Shows the values of a component, material or ScriptableObject |
+| `component_values` | Shows the values of a component, material or ScriptableObject. For an object in a nested prefab it also tells which file sets a value (`field`), and lists everything that a file overrides (`overrides`) |
 | `find_objects` | Finds objects by name, component or script, including those that come from nested prefabs |
 | `asset_links` | Shows where an asset is used, or what it uses |
 | `broken_links` | Finds broken references |
 | `odd_values` | Compares similar objects in a prefab or scene and lists values in which a few differ from most |
 | `compile_check` | Checks that the code compiles, using dotnet |
 | `run_tests` | Runs EditMode and PlayMode tests, and reports files that were added, deleted or written meanwhile (it does not restore them) |
-| `change_preview` | Prepares a change to values in a prefab, scene, material or `.asset` and shows the lines that would change. Writes nothing |
+| `change_preview` | Prepares a change to values in a prefab, scene, material or `.asset` and shows the lines that would change. Can also remove an override, so that the nested prefab's own value holds again (`drop_override`). Writes nothing |
 | `change_apply` | Writes a prepared change |
 | `change_undo` | Restores files changed by `change_apply` or `run_csharp` |
 | `play_mode` | Starts or stops the game. Opens Unity minimised if the project is closed |
 | `game_screenshot` | Takes a picture of the Game view, including the UI. Also in several screen sizes at once (`sizes`), or as a series that shows an animation (`frames`), on one sheet |
-| `ui_action` | Lists what can be pressed, clicks buttons, types into fields, scrolls lists, measures the real size of UI objects |
+| `ui_action` | Lists what can be pressed and why other things cannot, clicks buttons, types into fields and scrolls lists. Measures the real size of UI objects, and tells why one cannot be seen and which stored value causes it |
+| `game_wait` | Waits until a button can be pressed, something is shown or gone, a text appears, or a scene is loaded. If that takes too long, it tells what stands in the way |
 | `console_log` | Reads Console errors and messages with file and line, even after Unity was closed |
 | `run_csharp` | Runs C# code in the Unity Editor, for work the other tools cannot do |
-| `job_status`, `job_cancel` | Shows or cancels a compile, a test run, starting the game, or C# code that has not started yet |
+| `job_status`, `job_cancel` | Shows or cancels a compile, a test run, starting the game, waiting for something in it, or C# code that has not started yet |
 
 ## Performance
 Measured on 2026-12-24 with a real Unity 6 game: 2,007 prefabs (576 MB), 139 scenes and 12,339 `.meta` files. PC: AMD Ryzen 7 8700F 8-Core Processor, 32 GB RAM.
@@ -83,7 +84,7 @@ Claude Sonnet 5.6. Every task was solved correctly both ways. The two searches a
 ### The server itself
 | | |
 |---|---|
-| Size | one 8.3 MB `.exe`, nothing else to install for reading and editing |
+| Size | one 8.4 MB `.exe`, nothing else to install for reading and editing |
 | Start | 0.04 s |
 | First question, which indexes the project | 1.3 s, or 8 s when Windows has not read the files recently |
 | Values of a component | 0.04 s |
@@ -100,6 +101,8 @@ Times are the median of 5 calls, without the time the AI needs to think. None of
 ## Changing values
 - Numbers, text, on/off, enums (as a number) and references can be changed. The rest of the file stays the same, byte for byte.
 - Changes to objects inside a nested prefab are stored as overrides in the edited file. The source prefab is not touched.
+- Removing an override changes the file in the same way as Revert in Unity. Only overrides of the edited file itself can be removed. Where it changes the length of a list, that goes back only together with the whole list.
+- The preview, the question to you and the result name the project folder, so you can see which project is about to change.
 - The AI decides whether to ask you before writing (`ask_user`). It does not ask when you gave a clear instruction or left the work to it. It asks when it has to guess or would go beyond what you asked for.
 - Nothing is written if the file changed after the preview, or if that file has unsaved work in Unity. Scenes cannot be written in Play Mode; other files can.
 - If Unity is open, it reloads the file. Ctrl+Z in Unity cannot undo the change; use `change_undo`. It keeps the last 200 changes, up to 50 MB per project.
@@ -112,6 +115,9 @@ Times are the median of 5 calls, without the time the AI needs to think. None of
 - The game keeps running while Unity is in the background or minimised, and your mouse is not used.
 - A Unity editor that the server opened closes when the session ends, unless you have started using its window or it has unsaved work.
 - Only things that receive uGUI events can be pressed. Dragging, holding, the keyboard and UI Toolkit are not supported yet.
+- Why a UI object cannot be seen: the first cause found is named, such as switched off, faded out, without size, cut off, outside the screen, not drawn by the camera, an empty text, or covered by a solid picture.
+  The value behind it is shown with the file that holds it, and with a note if the running game has changed it. It does not notice when 3D objects or pictures with transparent parts cover something, or where a canvas ends up that is drawn into a texture or by several cameras.
+- `game_wait` only looks, so it also works in a game that you started yourself.
 
 ## Running C# code
 - The code can do anything a program on your computer can do, also outside the project. **It is not sandboxed.**

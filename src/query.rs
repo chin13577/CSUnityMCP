@@ -1,10 +1,11 @@
 //! Answers questions about assets as short plain text.
 
 use crate::index::{extension, is_builtin, is_scanned, line_of, parse_guid, Guid, Index, Link, Role};
-use crate::scene::{Loaded, Loader, Object};
+use crate::scene::{stored, within, Loaded, Loader, Object, Override};
 use crate::yaml::{self, Node};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 type Answer = Result<String, String>;
@@ -216,9 +217,15 @@ struct Printer<'a> {
     paths: HashMap<i64, String>,
     items: usize,
     sprites: HashMap<String, HashMap<i64, String>>,
+    /// A star was printed, so it has to be explained.
+    starred: bool,
 }
 
-impl Printer<'_> {
+impl<'a> Printer<'a> {
+    fn new(index: &'a Index, l: &'a Loaded, items: usize) -> Self {
+        Printer { index, l, paths: l.paths(), items, sprites: HashMap::new(), starred: false }
+    }
+
     fn target(&mut self, id: i64, guid: Option<&str>) -> String {
         let Some(guid) = guid else {
             if id == 0 {
@@ -308,12 +315,41 @@ impl Printer<'_> {
         }
     }
 
-    fn print(&mut self, n: &Node, at: &str, indent: usize, changed: &[String], out: &mut String) {
-        let pad = "  ".repeat(indent);
-        let mark = |p: &str| {
-            let hit = changed.iter().any(|c| c == p || c.strip_prefix(p).is_some_and(|r| r.starts_with('.')));
-            if hit { " *" } else { "" }
+    /// A star for a value that this file overrides, and what the placed prefab
+    /// holds there when that is something else.
+    fn mark(&mut self, n: &Node, at: &str, changed: &[Override]) -> String {
+        let size = format!("{at}.Array.size");
+        let hits: Vec<&Override> = match n {
+            Node::Seq(_) => changed.iter().filter(|c| c.path == at || c.path == size).collect(),
+            _ => changed.iter().filter(|c| within(&c.path, at)).collect(),
         };
+        let shown = self.inline(n);
+        if hits.is_empty() || shown.is_none() && !matches!(n, Node::Seq(_)) {
+            return String::new();
+        }
+        self.starred = true;
+        let mut source = Some(n.clone());
+        for c in hits {
+            let part = c.path[at.len()..].trim_start_matches('.');
+            match (part, &mut source) {
+                ("Array.size", _) => return format!(" * source: {} items", c.source.as_ref().and_then(Node::text).unwrap_or("0")),
+                ("", _) => source = c.source.clone(),
+                (part, Some(Node::Map(m))) => match &c.source {
+                    Some(s) => m.iter_mut().filter(|(k, _)| k == part).for_each(|(_, v)| *v = s.clone()),
+                    None => m.retain(|(k, _)| k != part),
+                },
+                _ => {}
+            }
+        }
+        match source {
+            None => " * source: nothing stored".into(),
+            Some(s) if s.same(n) => " *".into(),
+            Some(s) => format!(" * source: {}", self.inline(&s).unwrap_or_default()),
+        }
+    }
+
+    fn print(&mut self, n: &Node, at: &str, indent: usize, changed: &[Override], out: &mut String) {
+        let pad = "  ".repeat(indent);
         match n {
             Node::Map(m) => {
                 for (k, v) in m {
@@ -321,13 +357,14 @@ impl Printer<'_> {
                         continue;
                     }
                     let path = if at.is_empty() { k.clone() } else { format!("{at}.{k}") };
+                    let star = self.mark(v, &path, changed);
                     match self.inline(v) {
                         Some(t) => {
-                            let _ = writeln!(out, "{pad}{k}: {t}{}", mark(&path));
+                            let _ = writeln!(out, "{pad}{k}: {t}{star}");
                         }
                         None => {
                             let count = if let Node::Seq(s) = v { format!(" ({} items)", s.len()) } else { String::new() };
-                            let _ = writeln!(out, "{pad}{k}:{count}{}", mark(&path));
+                            let _ = writeln!(out, "{pad}{k}:{count}{star}");
                             self.print(v, &path, indent + 1, changed, out);
                         }
                     }
@@ -338,7 +375,7 @@ impl Printer<'_> {
                     let path = format!("{at}.Array.data[{i}]");
                     match self.inline(e) {
                         Some(t) => {
-                            let _ = writeln!(out, "{pad}[{i}] {t}{}", mark(&path));
+                            let _ = writeln!(out, "{pad}[{i}] {t}{}", self.mark(e, &path, changed));
                         }
                         None => {
                             let _ = writeln!(out, "{pad}[{i}]");
@@ -347,7 +384,9 @@ impl Printer<'_> {
                     }
                 }
                 if v.len() > self.items {
-                    let _ = writeln!(out, "{pad}... {} more items; raise max_items or name this field", v.len() - self.items);
+                    let hidden = |c: &&Override| (self.items..v.len()).any(|i| within(&c.path, &format!("{at}.Array.data[{i}]")));
+                    let some = changed.iter().any(|c| hidden(&c)).then_some(", some of them overridden in this file").unwrap_or_default();
+                    let _ = writeln!(out, "{pad}... {} more items{some}; raise max_items or name this field", v.len() - self.items);
                 }
             }
             Node::Scalar(s) => {
@@ -399,12 +438,247 @@ pub fn descend<'a>(n: &'a Node, field: &str) -> Option<&'a Node> {
     Some(at)
 }
 
+/// Follows a field name and returns it spelled as Unity does.
+pub fn canonical<'a>(root: &'a Node, field: &str) -> Option<(String, &'a Node)> {
+    let mut at = root;
+    let mut out = String::new();
+    for part in field.replace(".Array.data[", "[").replace('[', ".[").split('.').filter(|p| !p.is_empty()) {
+        if let Some(i) = part.strip_prefix('[').and_then(|p| p.strip_suffix(']')) {
+            let i: usize = i.trim().parse().ok()?;
+            at = at.items().get(i)?;
+            let _ = write!(out, ".Array.data[{i}]");
+            continue;
+        }
+        // Material properties are lists of single named entries.
+        if let Some(i) = at.items().iter().position(|i| matches!(i, Node::Map(m) if m.len() == 1 && m[0].0 == part)) {
+            at = at.items()[i].get(part)?;
+            let _ = write!(out, ".Array.data[{i}].{part}");
+            continue;
+        }
+        let key = if at.get(part).is_some() { part.to_string() } else { format!("m_{}{}", part.get(..1)?.to_uppercase(), part.get(1..)?) };
+        at = at.get(&key)?;
+        if !out.is_empty() {
+            out.push('.');
+        }
+        out.push_str(&key);
+    }
+    (!out.is_empty()).then_some((out, at))
+}
+
+/// The same value in the prefabs the object comes from, as far as they set it.
+fn trail(index: &Index, levels: &[(Rc<Loaded>, i64)], at: &str, out: &mut String) {
+    for (i, (l, id)) in levels.iter().enumerate() {
+        let Some(o) = l.object(*id) else { return };
+        let sets = o.overrides.iter().any(|c| within(&c.path, at));
+        if !sets && i + 1 < levels.len() {
+            continue;
+        }
+        let value = match stored(&o.data, at) {
+            None => "nothing stored".into(),
+            Some(n) => Printer::new(index, l, 0).inline(&n).unwrap_or_else(|| "several values".into()),
+        };
+        let _ = writeln!(out, "    in {}: {value}{}", l.path, if sets { ", overridden there" } else { "" });
+    }
+}
+
+/// One field with its value and the files that set it. None: no such field.
+/// Otherwise whether this file overrides it.
+fn traced(p: &mut Printer, loader: &mut Loader, o: &Object, field: &str, out: &mut String) -> Option<bool> {
+    let (at, n) = canonical(&o.data, field)?;
+    let here = o.overrides.iter().any(|c| within(&c.path, &at));
+    match p.inline(n) {
+        Some(t) => {
+            let _ = writeln!(out, "  {field}: {t}{}", if here { ", overridden in this file" } else { "" });
+        }
+        None => {
+            let _ = writeln!(out, "  {field}:");
+            p.print(n, &at, 2, &o.overrides, out);
+        }
+    }
+    trail(p.index, &loader.levels(p.l, o), &at, out);
+    Some(here)
+}
+
+/// The file and the object in it that something in a running game comes from.
+fn home(index: &Index, scene: &str, object: &str) -> Result<(String, String), String> {
+    let parts: Vec<&str> = object.split('/').collect();
+    // What a game makes from a prefab is called after it.
+    let Some(i) = parts.iter().rposition(|p| p.ends_with("(Clone)")) else {
+        let known = index.files.contains_key(scene);
+        return if known { Ok((scene.to_string(), object.to_string())) } else { Err(format!("{object} was made by the game, moved out of its scene, or stands in one that is not saved")) };
+    };
+    let name = parts[i].trim_end_matches("(Clone)").trim_end();
+    let end = format!("/{name}.prefab");
+    let mut found: Vec<&str> = index.files.keys().filter(|p| p.ends_with(&end)).map(String::as_str).collect();
+    found.sort_unstable();
+    match found[..] {
+        [one] => Ok((one.to_string(), [&[name], &parts[i + 1..]].concat().join("/"))),
+        [] => Err(format!("{object} was made by the game, and no prefab is called {name}")),
+        _ => Err(format!("{object} was made by the game from one of these: {}", found.join(", "))),
+    }
+}
+
+fn numbers(text: &str) -> Vec<f64> {
+    text.split(|c: char| !(c.is_ascii_digit() || "+-.eE".contains(c))).filter_map(|n| n.parse().ok()).collect()
+}
+
+/// Where the values are stored that keep something from being seen. Each cause
+/// comes from the add-on: scene, object, component, and fields with the values
+/// they have now, separated by tabs.
+pub fn behind(index: &Index, causes: &[String]) -> String {
+    const MOST: usize = 5;
+    let mut out = String::new();
+    let mut loader = Loader::new(index);
+    let mut overridden = false;
+    for cause in causes.iter().take(MOST) {
+        let parts: Vec<&str> = cause.split('\t').collect();
+        let [scene, object, component, fields @ ..] = &parts[..] else { continue };
+        let found = home(index, scene, object).and_then(|(asset, name)| {
+            let l = loader.load(&asset)?;
+            let id = pick(&l, &name).map_err(|_| format!("{object} is not in {asset} under this name, or not only once. The game may have made or renamed it"))?;
+            Ok((l, id))
+        });
+        let (l, id) = match found {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = writeln!(out, "Not found in a file: {e}.");
+                continue;
+            }
+        };
+        let Some(o) = l.object(id).into_iter().chain(l.comps(id)).find(|o| type_name(index, o) == *component) else {
+            let _ = writeln!(out, "Not found in a file: {} has no {component} on {object}.", l.path);
+            continue;
+        };
+        let mut p = Printer::new(index, &l, 10);
+        let _ = writeln!(out, "Stored in {} / {} (&{id}), {component}:", l.path, p.paths.get(&id).map_or("?", String::as_str));
+        for f in fields {
+            let (field, now) = f.split_once('=').unwrap_or((f, ""));
+            overridden |= traced(&mut p, &mut loader, o, field, &mut out).unwrap_or(false);
+            let (is, was) = (numbers(now), canonical(&o.data, field).and_then(|f| p.inline(f.1)).map_or(vec![], |t| numbers(&t)));
+            if !is.is_empty() && (is.len() != was.len() || is.iter().zip(&was).any(|(a, b)| (a - b).abs() > 0.001 * a.abs().max(1.0))) {
+                let _ = writeln!(out, "    BUT NOW it is ({}): it was changed after it was loaded, by a script, an animation or by hand", now.replace(' ', ", "));
+            }
+        }
+    }
+    if causes.len() > MOST {
+        let _ = writeln!(out, "... and {} more causes; name an object further down", causes.len() - MOST);
+    }
+    if overridden {
+        out.push_str("change_preview with drop_override=true gives an overridden value back to the nested prefab.\n");
+    }
+    out
+}
+
+/// Values that say where a placed prefab stands and what it is called. Unity
+/// calls them default overrides and stores them whether they differ or not.
+fn placement(o: &Object, path: &str) -> bool {
+    const FIELDS: &[&str] = &["m_LocalPosition", "m_LocalRotation", "m_AnchoredPosition", "m_SizeDelta", "m_AnchorMin", "m_AnchorMax", "m_Pivot"];
+    match o.class {
+        1 => path == "m_Name",
+        4 | 224 => FIELDS.iter().any(|f| within(path, f)),
+        _ => false,
+    }
+}
+
+/// Every value that a file overrides on the prefabs placed in it.
+pub fn overridden(index: &Index, asset: &str, object: Option<&str>, component: Option<&str>, field: Option<&str>) -> Answer {
+    const MOST: usize = 100;
+    let path = resolve_readable(index, asset)?;
+    if !holds_objects(&path) {
+        return Err(format!("{path} is not a prefab or scene, so there are no prefabs placed in it."));
+    }
+    let l = Loader::new(index).load(&path)?;
+    let mut todo: Vec<i64> = match object {
+        Some(o) => vec![pick(&l, o)?],
+        None => l.roots.iter().rev().copied().collect(),
+    };
+    // The object that stands for a whole placed prefab, by instance.
+    let instance = |id: &i64| l.object(*id).and_then(|o| o.origin).map(|o| o.0);
+    let parents: HashMap<i64, i64> = l.children.iter().flat_map(|(p, c)| c.iter().map(|c| (*c, *p))).collect();
+    let is_top = |id: &i64| instance(id).is_some() && parents.get(id).and_then(instance) != instance(id);
+    let tops: HashMap<i64, i64> = l.objects.iter().filter(|o| o.class == 1 && is_top(&o.id)).filter_map(|o| Some((instance(&o.id)?, o.id))).collect();
+    let mut p = Printer::new(index, &l, 0);
+    let show = |p: &mut Printer, n: &Node| p.inline(n).map_or("?".to_string(), |t| if t.is_empty() { "empty".into() } else { t });
+    let (mut count, mut objects, mut placed, mut last) = (0, 0, HashSet::new(), None);
+    let mut body = String::new();
+    while let Some(id) = todo.pop() {
+        todo.extend(l.children.get(&id).into_iter().flatten().rev());
+        let mut rows: Vec<String> = vec![];
+        let mut kinds: HashMap<String, usize> = HashMap::new();
+        for o in l.object(id).into_iter().chain(l.comps(id)) {
+            let kind = type_name(index, o);
+            let nth = kinds.entry(kind.clone()).or_default();
+            *nth += 1;
+            if component.is_some_and(|c| !kind.eq_ignore_ascii_case(c) && !o.kind.eq_ignore_ascii_case(c)) {
+                continue;
+            }
+            let kind = if *nth > 1 { format!("{kind}#{nth}") } else { kind };
+            let only = field.map(|f| canonical(&o.data, f).map(|f| f.0));
+            let mut seen = HashSet::new();
+            for c in &o.overrides {
+                let wanted = only.as_ref().is_none_or(|f| f.as_ref().is_some_and(|f| within(&c.path, f)));
+                if !wanted || within(&c.path, "m_LocalEulerAnglesHint") || c.path == "m_RootOrder" || !seen.insert(&c.path) {
+                    continue;
+                }
+                if field.is_none() && is_top(&id) && placement(o, &c.path) {
+                    placed.insert(id);
+                    continue;
+                }
+                let now = stored(&o.data, &c.path);
+                let source = match (&c.source, &now) {
+                    (None, _) => "nothing stored".to_string(),
+                    (Some(a), Some(b)) if a.same(b) => "the same".into(),
+                    (Some(a), _) => show(&mut p, a),
+                };
+                let now = now.map_or("nothing".into(), |n| show(&mut p, &n));
+                let name = c.path.replace(".Array.data[", "[").replace(".Array.size", " (number of entries)");
+                rows.push(format!("    {kind}.{name}: {now}  source: {source}\n"));
+            }
+        }
+        if rows.is_empty() {
+            continue;
+        }
+        objects += 1;
+        if count < MOST {
+            let of = instance(&id);
+            let top = of.and_then(|i| tops.get(&i));
+            if of != last && let (Some(i), Some(top)) = (of, top) {
+                let _ = writeln!(body, "{} (&{top}), placed from {}:", p.paths[top], l.places.get(&i).map_or("?", String::as_str));
+            }
+            last = of;
+            // What is in a placed prefab goes on from the path of that.
+            if top != Some(&id) {
+                let full = p.paths.get(&id).map_or("?", String::as_str);
+                let _ = writeln!(body, "  {} (&{id})", top.and_then(|t| full.strip_prefix(p.paths[t].as_str())).unwrap_or(full));
+            }
+            rows.iter().take(MOST - count).for_each(|r| body.push_str(r));
+        }
+        count += rows.len();
+    }
+    let scope = object.map(|o| format!(" in {o}")).unwrap_or_default();
+    let mut out = match count {
+        0 if l.places.is_empty() => format!("{path} has no prefabs placed in it that could be read, so it overrides nothing.\n"),
+        0 => format!("{path} overrides no such value{scope}.\n"),
+        _ => format!("{path} overrides {count} values on {objects} objects{scope}. source: what the placed prefab holds there.\n"),
+    };
+    out.push_str(&body);
+    if count > MOST {
+        let _ = writeln!(out, "... {} more; name an object further down, a component or a field", count - MOST);
+    }
+    if !placed.is_empty() {
+        let _ = writeln!(out, "Left out: name, position, rotation, size and anchors of {} placed prefabs themselves. component_values shows them for one of them.", placed.len());
+    }
+    notes(&l, &mut out);
+    Ok(out)
+}
+
 pub fn values(index: &Index, asset: &str, object: Option<&str>, component: Option<&str>, field: Option<&str>, items: usize) -> Answer {
     let path = resolve_readable(index, asset)?;
     if !is_scanned(&path) {
         return Err(format!("{path} is not a Unity text asset, so it has no stored values to show. asset_links can still tell what uses it."));
     }
-    let l = Loader::new(index).load(&path)?;
+    let mut loader = Loader::new(index);
+    let l = loader.load(&path)?;
     let mut shown: Vec<&Object> = vec![];
     let mut out = String::new();
     if holds_objects(&path) {
@@ -441,9 +715,8 @@ pub fn values(index: &Index, asset: &str, object: Option<&str>, component: Optio
     } else if shown.is_empty() {
         return Err(format!("Nothing in {path} matches that object."));
     }
-    let mut p = Printer { index, l: &l, paths: l.paths(), items, sprites: HashMap::new() };
+    let mut p = Printer::new(index, &l, items);
     let mut found = false;
-    let mut starred = false;
     let many = 25;
     for o in shown.iter().take(many) {
         let name = o.data.str("m_Name").filter(|_| !holds_objects(&path)).map(|n| format!(" \"{n}\"")).unwrap_or_default();
@@ -452,21 +725,14 @@ pub fn values(index: &Index, asset: &str, object: Option<&str>, component: Optio
             None => {
                 out.push_str(&head);
                 p.print(&o.data, "", 1, &o.overrides, &mut out);
-                starred |= !o.overrides.is_empty();
             }
             Some(f) => {
-                if let Some(n) = descend(&o.data, f) {
+                let before = out.len();
+                out.push_str(&head);
+                if traced(&mut p, &mut loader, o, f, &mut out).is_some() {
                     found = true;
-                    out.push_str(&head);
-                    match p.inline(n) {
-                        Some(t) => {
-                            let _ = writeln!(out, "  {f}: {t}");
-                        }
-                        None => {
-                            let _ = writeln!(out, "  {f}:");
-                            p.print(n, f, 2, &o.overrides, &mut out);
-                        }
-                    }
+                } else {
+                    out.truncate(before);
                 }
             }
         }
@@ -477,8 +743,8 @@ pub fn values(index: &Index, asset: &str, object: Option<&str>, component: Optio
     if field.is_some() && !found {
         return Err(format!("No field \"{}\" there. A field left at its default may not be stored in the file.", field.unwrap()));
     }
-    if starred {
-        out.push_str("* changed by this file compared with its source prefab\n");
+    if p.starred {
+        out.push_str("* overridden in this file. source: what the placed prefab holds there, if it differs\n");
     }
     notes(&l, &mut out);
     Ok(out)
@@ -504,7 +770,7 @@ pub fn odd(index: &Index, asset: &str, objects: &str, component: Option<&str>) -
         let have = if group.is_empty() { String::new() } else { format!(": {}", group.iter().map(|g| g.1.as_str()).collect::<Vec<_>>().join(", ")) };
         return Err(format!("{} objects in {path} fit \"{objects}\"{have}. At least 3 are needed to tell which one is odd. * stands for any part of a name, as in *Btn/Label.", group.len()));
     }
-    let mut p = Printer { index, l: &l, paths: paths.clone(), items: usize::MAX, sprites: HashMap::new() };
+    let mut p = Printer::new(index, &l, usize::MAX);
     // Component and field, then the value of each object that has it.
     let mut all: BTreeMap<(String, String), Vec<(usize, String)>> = BTreeMap::new();
     let mut part_of: HashMap<(String, String), usize> = HashMap::new();

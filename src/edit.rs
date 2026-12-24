@@ -1,10 +1,10 @@
 //! Changes stored values by replacing only the bytes of that value, or by adding
-//! one override when the object comes from a nested prefab.
+//! or removing overrides when the object comes from a nested prefab.
 
 use crate::csharp::{self, Kind};
 use crate::index::{extension, is_scanned, parse_guid, Guid, Index};
-use crate::query::{descend, holds_objects, pick, resolve, resolve_readable, sprite_names, type_name, HIDDEN};
-use crate::scene::{Loaded, Loader, Object};
+use crate::query::{canonical, descend, holds_objects, pick, resolve, resolve_readable, sprite_names, type_name, HIDDEN};
+use crate::scene::{stored, within, Loaded, Loader, Object, Override};
 use crate::unity::{self, Bridge, State};
 use crate::yaml::{self, Node};
 use serde_json::Value;
@@ -16,7 +16,8 @@ pub struct Change {
     pub object: Option<String>,
     pub component: Option<String>,
     pub field: String,
-    pub value: Value,
+    /// None: remove this file's override, so that the nested prefab's value holds.
+    pub value: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -157,33 +158,6 @@ fn target<'a>(index: &Index, l: &'a Loaded, object: Option<&str>, component: Opt
     }
 }
 
-/// Follows a field name and returns it spelled as Unity does.
-fn canonical<'a>(root: &'a Node, field: &str) -> Option<(String, &'a Node)> {
-    let mut at = root;
-    let mut out = String::new();
-    for part in field.replace(".Array.data[", "[").replace('[', ".[").split('.').filter(|p| !p.is_empty()) {
-        if let Some(i) = part.strip_prefix('[').and_then(|p| p.strip_suffix(']')) {
-            let i: usize = i.trim().parse().ok()?;
-            at = at.items().get(i)?;
-            let _ = write!(out, ".Array.data[{i}]");
-            continue;
-        }
-        // Material properties are lists of single named entries.
-        if let Some(i) = at.items().iter().position(|i| matches!(i, Node::Map(m) if m.len() == 1 && m[0].0 == part)) {
-            at = at.items()[i].get(part)?;
-            let _ = write!(out, ".Array.data[{i}].{part}");
-            continue;
-        }
-        let key = if at.get(part).is_some() { part.to_string() } else { format!("m_{}{}", part.get(..1)?.to_uppercase(), part.get(1..)?) };
-        at = at.get(&key)?;
-        if !out.is_empty() {
-            out.push('.');
-        }
-        out.push_str(&key);
-    }
-    (!out.is_empty()).then_some((out, at))
-}
-
 fn walk_mut<'a>(n: &'a mut Node, path: &str) -> Option<&'a mut Node> {
     let mut at = n;
     for part in path.replace(".Array.data[", ".[").split('.') {
@@ -236,12 +210,16 @@ const WHOLE: &str = "whole:";
 fn one(index: &Index, path: &str, src: &[u8], c: &Change) -> Result<(Vec<u8>, String, Vec<String>), String> {
     let l = load(index, path, src)?;
     let o = target(index, &l, c.object.as_deref(), c.component.as_deref())?;
+    let Some(value) = &c.value else {
+        let (out, what) = give_back(index, path, src, &l, o, &c.field)?;
+        return Ok((out, what, vec![]));
+    };
     let parts = match canonical(&o.data, &c.field) {
-        Some((field, old)) => parts(&field, old, &c.value)?.map(|p| (field, p)),
+        Some((field, old)) => parts(&field, old, value)?.map(|p| (field, p)),
         None => None,
     };
     let Some((field, parts)) = parts else {
-        let (out, w, notes) = change(index, path, src, &l, o, &c.field, &c.value)?;
+        let (out, w, notes) = change(index, path, src, &l, o, &c.field, value)?;
         return Ok((out, format!("{}{}: {} -> {}{}", w.whose, w.field, w.from, w.to, w.after), notes));
     };
     let mut bytes = src.to_vec();
@@ -324,40 +302,65 @@ struct What {
 
 type Changed = (Vec<u8>, What, Vec<String>);
 
+fn no_field(o: &Object, kind: &str, asked: &str) -> String {
+    let names: Vec<&str> = match &o.data {
+        Node::Map(m) => m.iter().map(|(k, _)| k.as_str()).filter(|k| !HIDDEN.contains(k)).collect(),
+        _ => vec![],
+    };
+    format!(
+        "{kind} has no stored field \"{asked}\". A field that was added to the script after this file was last saved is not in it yet; save the asset once in Unity. Stored fields: {}",
+        names.join(", ")
+    )
+}
+
+/// Why this field is never changed here.
+fn locked(path: &str, l: &Loaded, o: &Object, field: &str) -> Option<String> {
+    let top = field.split(['.', '[']).next().unwrap_or_default();
+    let last = field.rsplit('.').next().unwrap_or_default();
+    if HIDDEN.contains(&top) || top == "references" || top == "m_RootOrder" || last == "serializedVersion" || last == "rid" {
+        return Some(format!("{field} is Unity's own bookkeeping and is not changed here."));
+    }
+    if o.class == 1660057539 {
+        return Some("The list of a scene's root objects is Unity's own bookkeeping and is not changed here.".into());
+    }
+    if top == "m_LocalEulerAnglesHint" {
+        return Some("m_LocalEulerAnglesHint is only a display hint. Change m_LocalRotation, which holds the real rotation.".into());
+    }
+    let root = o.class == 1 && field == "m_Name" && extension(path) == "prefab" && l.roots.first() == Some(&o.id);
+    root.then(|| "The root of a prefab is always named after its file. Rename the file in Unity instead.".into())
+}
+
+const UNREADABLE: &str = "This object comes from a file only Unity can read, so it cannot be changed here.";
+const INVENTED: &str = "Unity gave this nested object an id that cannot be worked out here. Change it in Unity.";
+
+/// "Root/Child / Image."
+fn whose(l: &Loaded, o: &Object, kind: &str) -> String {
+    let go = if o.class == 1 { o.id } else { o.data.local_id("m_GameObject") };
+    format!("{}{kind}.", l.paths().get(&go).map(|p| format!("{p} / ")).unwrap_or_default())
+}
+
+fn show(index: &Index, l: &Loaded, n: &Node) -> String {
+    match (n.as_ref(), n.text()) {
+        (Some(r), _) => name_of(index, l, r.file_id, r.guid),
+        (_, Some("")) => "(empty)".to_string(),
+        (_, Some(t)) => short(&t.replace('\n', "\\n"), 600),
+        _ => String::new(),
+    }
+}
+
 fn change(index: &Index, path: &str, src: &[u8], l: &Loaded, o: &Object, asked: &str, value: &Value) -> Result<Changed, String> {
     if o.unreadable {
-        return Err("This object comes from a file only Unity can read, so it cannot be changed here.".into());
+        return Err(UNREADABLE.into());
     }
     let kind = type_name(index, o);
     let packed = canonical(&o.data, asked).is_none().then(|| in_block(index, o, asked, value)).flatten().transpose()?;
     let wanted = packed.as_ref().map_or(asked, |p| p.0.as_str());
-    let Some((field, old)) = canonical(&o.data, wanted) else {
-        let names: Vec<&str> = match &o.data {
-            Node::Map(m) => m.iter().map(|(k, _)| k.as_str()).filter(|k| !HIDDEN.contains(k)).collect(),
-            _ => vec![],
-        };
-        return Err(format!(
-            "{kind} has no stored field \"{}\". A field that was added to the script after this file was last saved is not in it yet; save the asset once in Unity. Stored fields: {}",
-            asked,
-            names.join(", ")
-        ));
-    };
-    let top = field.split(['.', '[']).next().unwrap_or_default();
-    let last = field.rsplit('.').next().unwrap_or_default();
-    if HIDDEN.contains(&top) || top == "references" || top == "m_RootOrder" || last == "serializedVersion" || last == "rid" {
-        return Err(format!("{field} is Unity's own bookkeeping and is not changed here."));
-    }
-    if o.class == 1660057539 {
-        return Err("The list of a scene's root objects is Unity's own bookkeeping and is not changed here.".into());
-    }
-    if top == "m_LocalEulerAnglesHint" {
-        return Err("m_LocalEulerAnglesHint is only a display hint. Change m_LocalRotation, which holds the real rotation.".into());
-    }
-    if o.class == 1 && field == "m_Name" && extension(path) == "prefab" && l.roots.first() == Some(&o.id) {
-        return Err("The root of a prefab is always named after its file. Rename the file in Unity instead.".into());
+    let Some((field, old)) = canonical(&o.data, wanted) else { return Err(no_field(o, &kind, asked)) };
+    if let Some(why) = locked(path, l, o, &field) {
+        return Err(why);
     }
     let script = script_of(o);
-    let colour = || (last == "rgba").then_some(Kind::Whole { min: 0, max: u32::MAX.into() });
+    let colour = || field.ends_with(".rgba").then_some(Kind::Whole { min: 0, max: u32::MAX.into() });
     let declared = script.and_then(|g| csharp::declared(index, g, &field)).or_else(colour);
     let mut notes = vec![];
     let new = if let Some((_, block, _)) = &packed {
@@ -378,25 +381,116 @@ fn change(index: &Index, path: &str, src: &[u8], l: &Loaded, o: &Object, asked: 
     let out = match o.origin {
         None => direct(src, o.id, &field, &new)?,
         Some(origin) if !o.invented => over(src, origin, &field, &new)?,
-        Some(_) => return Err("Unity gave this nested object an id that cannot be worked out here. Change it in Unity.".into()),
+        Some(_) => return Err(INVENTED.into()),
     };
-    let after = check(index, path, l, &out, o.id, &field, &new)?;
-    let go = if o.class == 1 { o.id } else { o.data.local_id("m_GameObject") };
-    let place = l.paths().get(&go).cloned();
-    let show = |l: &Loaded, n: &Node| match (n.as_ref(), n.text()) {
-        (Some(r), _) => name_of(index, l, r.file_id, r.guid),
-        (_, Some(t)) if t.is_empty() => "(empty)".to_string(),
-        (_, Some(t)) => short(&t.replace('\n', "\\n"), 600),
-        _ => String::new(),
-    };
+    let after = check(index, path, l, &out, o.id, &field, |a, b| {
+        let mut a = a.data.clone();
+        let Some(slot) = walk_mut(&mut a, &field) else { return false };
+        *slot = new.node();
+        a.same(&b.data)
+    })?;
     let what = What {
-        whose: format!("{}{kind}.", place.map(|p| format!("{p} / ")).unwrap_or_default()),
-        from: packed.as_ref().map_or_else(|| show(l, old), |p| p.2.0.clone()),
-        to: packed.as_ref().map_or_else(|| show(&after, &new.node()), |p| p.2.1.clone()),
+        whose: whose(l, o, &kind),
+        from: packed.as_ref().map_or_else(|| show(index, l, old), |p| p.2.0.clone()),
+        to: packed.as_ref().map_or_else(|| show(index, &after, &new.node()), |p| p.2.1.clone()),
         after: if o.origin.is_some() { "  (override in this file; the nested prefab stays as it is)" } else { "" },
         field: if packed.is_some() { asked.to_string() } else { field },
     };
     Ok((out, what, notes))
+}
+
+/// Removes this file's overrides of a field and of all in it, so that what the
+/// nested prefab holds is seen again. Returns the new contents and what changes.
+fn give_back(index: &Index, path: &str, src: &[u8], l: &Loaded, o: &Object, asked: &str) -> Result<(Vec<u8>, String), String> {
+    if o.unreadable {
+        return Err(UNREADABLE.into());
+    }
+    let kind = type_name(index, o);
+    let Some(origin) = o.origin else {
+        return Err(format!("This {kind} is stored in {path} itself, not in a nested prefab, so it has no overrides. Give a value instead."));
+    };
+    if o.invented {
+        return Err(INVENTED.into());
+    }
+    if let Some(list) = asked.strip_suffix(".Array.size").or(asked.strip_suffix(" (number of entries)")) {
+        return Err(format!("The number of entries cannot be given back without the entries. Give back the whole list: {list}"));
+    }
+    const LINKED: &str = "belongs to a [SerializeReference] object, whose parts hang together. Give it back in Unity.";
+    if asked.starts_with("managedReferences") {
+        return Err(format!("{asked} {LINKED}"));
+    }
+    let (field, _) = canonical(&o.data, asked).ok_or_else(|| no_field(o, &kind, asked))?;
+    if let Some(why) = locked(path, l, o, &field) {
+        return Err(why);
+    }
+    if field.starts_with("m_LocalRotation.") {
+        return Err("The four numbers of a rotation belong together. Give back m_LocalRotation.".into());
+    }
+    let (gone, left): (Vec<&Override>, Vec<&Override>) = o.overrides.iter().partition(|c| within(&c.path, &field));
+    let (out, stored_here) = without(src, origin, &field)?;
+    if stored_here != gone.len() {
+        return Err(format!("{path} overrides {field} in a way that cannot be followed here, as with lists that Unity stores as one block. Give it back in Unity."));
+    }
+    if gone.is_empty() {
+        let mut loader = Loader::new(index);
+        let levels = loader.levels(l, o);
+        let sets = levels.iter().find(|(l, id)| l.object(*id).is_some_and(|o| o.overrides.iter().any(|c| within(&c.path, &field))));
+        let from = sets.or(levels.last()).map_or(String::new(), |(l, _)| format!(" It gets its value from {}; change it there, or give a value here.", l.path));
+        return Err(format!("{path} does not override {field} of this {kind}.{from}"));
+    }
+    if gone.iter().any(|c| stored(&o.data, &c.path).is_some_and(|n| n.get("rid").is_some())) {
+        return Err(format!("{field} {LINKED}"));
+    }
+    let list = field.rsplit_once(".Array.data[").map(|(list, _)| list);
+    // An entry that only this file's longer list has cannot be given back alone.
+    let after = check(index, path, l, &out, o.id, &field, |a, b| {
+        let same = |c: &&Override| match (&c.source, stored(&b.data, &c.path)) {
+            (Some(a), Some(b)) => a.same(&b),
+            (None, None) => true,
+            _ => false,
+        };
+        let (mut rest, mut now) = (a.data.clone(), b.data.clone());
+        blank(&mut rest, &field);
+        blank(&mut now, &field);
+        b.overrides.iter().map(|c| &c.path).eq(left.iter().map(|c| &c.path)) && gone.iter().all(same) && rest.same(&now)
+    })
+    .map_err(|e| match list {
+        Some(list) if gone.iter().any(|c| c.source.is_none()) => format!("{path} makes this list longer than the nested prefab does, so {field} cannot be given back alone. Give back the whole list: {list}"),
+        _ => e,
+    })?;
+    let now = after.object(o.id).ok_or("That object cannot be read any more.")?;
+    let mut said: Vec<String> = vec![];
+    for c in &gone {
+        let value = |l: &Loaded, o: &Object| stored(&o.data, &c.path).map(|n| show(index, l, &n));
+        let part = c.path[field.len()..].replace(".Array.data[", "[").replace(".Array.size", " number of entries");
+        let part = part.trim_start_matches(['.', ' ']);
+        let none = if c.path.contains(".Array.data[") { "gone" } else { "not stored there, so its default" };
+        let line = format!("{part}{}{} -> {}", if part.is_empty() { "" } else { " " }, value(l, o).unwrap_or_default(), value(&after, now).unwrap_or(none.into()));
+        if !said.contains(&line) {
+            said.push(line);
+        }
+    }
+    let more = if said.len() > 12 { format!(" and {} more", said.len() - 12) } else { String::new() };
+    said.truncate(12);
+    Ok((out, format!("{}{field}: {}{more}  (override removed; the nested prefab's own value again)", whose(l, o, &kind), said.join(", "))))
+}
+
+/// Takes a value out, and the groups that are left empty by that.
+fn blank(n: &mut Node, path: &str) {
+    if path.ends_with(']') {
+        if let Some(slot) = walk_mut(n, path) {
+            *slot = Node::scalar("");
+        }
+        return;
+    }
+    let (above, key) = path.rsplit_once('.').unwrap_or(("", path));
+    let group = if above.is_empty() { Some(&mut *n) } else { walk_mut(n, above) };
+    let Some(Node::Map(m)) = group else { return };
+    m.retain(|(k, _)| k != key);
+    let empty = m.is_empty();
+    if empty && !above.is_empty() {
+        blank(n, above);
+    }
 }
 
 type Block = (String, String, (String, String));
@@ -783,6 +877,48 @@ fn direct(src: &[u8], id: i64, field: &str, new: &New) -> Result<Vec<u8>, String
     put(src, at, new)
 }
 
+const ODD: &str = "The overrides in this file are laid out in an unknown way. Change this in Unity.";
+
+/// The lines of one stored override.
+fn entry(src: &[u8], m: &Node) -> Option<std::ops::Range<usize>> {
+    let Node::Map(t) = m.get("target")? else { return None };
+    let Node::Scalar(first) = &t.first()?.1 else { return None };
+    if first.span.end == 0 {
+        return None;
+    }
+    let start = line_start(src, first.span.start);
+    let lead = src[start..].iter().take_while(|b| **b == b' ').count();
+    let end = after_line(src, braces(src, m.get("objectReference")?)?.end);
+    src[start + lead..].starts_with(b"- target: {").then_some(start..end)
+}
+
+/// The file without its overrides of a field of a nested object, and how many
+/// there were.
+fn without(src: &[u8], (instance, id): (i64, i64), field: &str) -> Result<(Vec<u8>, usize), String> {
+    let data = section(src, instance)?;
+    let source = data.get("m_SourcePrefab").and_then(Node::as_ref).and_then(|r| r.guid).ok_or("The nested prefab has no source.")?;
+    let mods = data.get("m_Modification").and_then(|m| m.get("m_Modifications")).map_or(&[][..], Node::items);
+    let gone: Vec<&Node> = mods
+        .iter()
+        .filter(|m| m.get("target").and_then(Node::as_ref).is_some_and(|r| r.guid == Some(source) && r.file_id == id))
+        .filter(|m| m.str("propertyPath").is_some_and(|p| within(p, field)))
+        .collect();
+    let lines: Vec<std::ops::Range<usize>> = gone.iter().map(|m| entry(src, m)).collect::<Option<_>>().ok_or(ODD)?;
+    let mut out = src.to_vec();
+    for r in lines.iter().rev() {
+        out.drain(r.clone());
+    }
+    if let Some(first) = lines.first().filter(|_| gone.len() == mods.len()) {
+        // Unity writes an empty list like this.
+        let head = src[..first.start].trim_ascii_end().len();
+        if !src[..head].ends_with(b" m_Modifications:") {
+            return Err(ODD.into());
+        }
+        out.splice(head..head, *b" []");
+    }
+    Ok((out, gone.len()))
+}
+
 /// The object comes from a nested prefab: change or add an override.
 fn over(src: &[u8], (instance, id): (i64, i64), field: &str, new: &New) -> Result<Vec<u8>, String> {
     let data = section(src, instance)?;
@@ -798,25 +934,11 @@ fn over(src: &[u8], (instance, id): (i64, i64), field: &str, new: &New) -> Resul
     }
     // Unity keeps overrides sorted by the object they are for.
     let after = mods.iter().rposition(|m| of(m) == Some(id)).or_else(|| mods.iter().rposition(|m| of(m).is_some_and(|o| o < id)));
-    let first = |m: &Node| match m.get("target") {
-        Some(Node::Map(t)) => match &t.first()?.1 {
-            Node::Scalar(s) if s.span.end > 0 => Some(line_start(src, s.span.start)),
-            _ => None,
-        },
-        _ => None,
-    };
-    const ODD: &str = "The overrides in this file are laid out in an unknown way. Change this in Unity.";
-    let sample = first(mods.first().ok_or("This nested prefab has no overrides yet. Change one value in Unity first.")?).ok_or(ODD)?;
+    let sample = entry(src, mods.first().ok_or("This nested prefab has no overrides yet. Change one value in Unity first.")?).ok_or(ODD)?.start;
     let lead = src[sample..].iter().take_while(|b| **b == b' ').count();
-    if !src[sample + lead..].starts_with(b"- target: {") {
-        return Err(ODD.into());
-    }
     let at = match after {
         None => sample,
-        Some(i) => {
-            let last = mods[i].get("objectReference").and_then(|r| braces(src, r)).ok_or(ODD)?;
-            after_line(src, last.end)
-        }
+        Some(i) => entry(src, &mods[i]).ok_or(ODD)?.end,
     };
     let (nl, pad) = (newline(src, sample), " ".repeat(lead));
     let (value, link) = match new {
@@ -835,9 +957,9 @@ fn over(src: &[u8], (instance, id): (i64, i64), field: &str, new: &New) -> Resul
     Ok(replace(src, at..at, &text))
 }
 
-/// Reads the new contents back: the value must be the requested one and every
-/// other value in the file must be what it was.
-fn check(index: &Index, path: &str, old: &Loaded, bytes: &[u8], id: i64, field: &str, new: &New) -> Result<std::rc::Rc<Loaded>, String> {
+/// Reads the new contents back: the changed object, before and now, must be as
+/// `right` wants it, and every other value in the file must be what it was.
+fn check(index: &Index, path: &str, old: &Loaded, bytes: &[u8], id: i64, field: &str, right: impl Fn(&Object, &Object) -> bool) -> Result<std::rc::Rc<Loaded>, String> {
     const STOP: &str = "The prepared file did not pass its own check, so the change was given up. Nothing was written.";
     let now = load(index, path, bytes).map_err(|e| format!("{STOP} ({e})"))?;
     // Notes mention objects by name, so a new name changes their wording.
@@ -846,16 +968,7 @@ fn check(index: &Index, path: &str, old: &Loaded, bytes: &[u8], id: i64, field: 
         return Err(STOP.into());
     }
     for (a, b) in old.objects.iter().zip(&now.objects) {
-        let same = if a.id != b.id || a.class != b.class {
-            false
-        } else if a.id != id {
-            a.data.same(&b.data)
-        } else {
-            let mut a = a.data.clone();
-            let slot = walk_mut(&mut a, field).ok_or(STOP)?;
-            *slot = new.node();
-            a.same(&b.data)
-        };
+        let same = a.id == b.id && a.class == b.class && if a.id == id { right(a, b) } else { a.data.same(&b.data) };
         if !same {
             return Err(format!("{STOP} ({} {})", b.kind, b.id));
         }
@@ -1061,6 +1174,86 @@ mod tests {
         assert_eq!(differences(b"a\n  n: 50\nb\n", b"a\n  n: 22\nb\n"), ["line 2: n: 50 -> n: 22"]);
     }
 
+    /// Cell.prefab is placed in Row.prefab, and that in Shop.unity. The last two
+    /// override values of the cell.
+    #[test]
+    fn overrides_are_listed_traced_and_removed() {
+        let dir = std::env::temp_dir().join(format!("csum-drop-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Assets")).unwrap();
+        let w = |n: &str, guid: u32, s: &str| {
+            std::fs::write(dir.join("Assets").join(n), format!("%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n{s}")).unwrap();
+            std::fs::write(dir.join("Assets").join(format!("{n}.meta")), format!("fileFormatVersion: 2\nguid: {guid:032x}\n")).unwrap();
+        };
+        let own = |target: i64, guid: u32, path: &str, value: &str| {
+            format!("    - target: {{fileID: {target}, guid: {guid:032x},\n        type: 3}}\n      propertyPath: {path}\n      value: {value}\n      objectReference: {{fileID: 0}}\n")
+        };
+        let place = |id: u32, parent: u32, guid: u32, mods: &str| {
+            format!("--- !u!1001 &{id}\nPrefabInstance:\n  m_Modification:\n    m_TransformParent: {{fileID: {parent}}}\n    m_Modifications:\n{mods}    m_RemovedComponents: []\n  m_SourcePrefab: {{fileID: 100100000, guid: {guid:032x}, type: 3}}\n")
+        };
+        w("Cell.prefab", 1, "--- !u!1 &10\nGameObject:\n  m_Component:\n  - component: {fileID: 11}\n  - component: {fileID: 12}\n  m_Name: Cell\n  m_IsActive: 1\n--- !u!224 &11\nRectTransform:\n  m_GameObject: {fileID: 10}\n  m_Children: []\n  m_Father: {fileID: 0}\n  m_AnchorMin: {x: 0, y: 0.6}\n  m_AnchorMax: {x: 1, y: 0.9}\n--- !u!114 &12\nMonoBehaviour:\n  m_GameObject: {fileID: 10}\n  m_Script: {fileID: 11500000, guid: 00000000000000000000000000000009, type: 3}\n  m_EditorClassIdentifier: Game::Shelf\n  count: 3\n  other: {fileID: 11}\n  tags:\n  - a\n  - b\n  - c\n");
+        w("Row.prefab", 2, &("--- !u!1 &20\nGameObject:\n  m_Component:\n  - component: {fileID: 21}\n  m_Name: Row\n  m_IsActive: 1\n--- !u!224 &21\nRectTransform:\n  m_GameObject: {fileID: 20}\n  m_Children:\n  - {fileID: 111}\n  m_Father: {fileID: 0}\n".to_string()
+            + &place(100, 21, 1, &own(12, 1, "count", "5"))
+            + "--- !u!224 &111 stripped\nRectTransform:\n  m_CorrespondingSourceObject: {fileID: 11, guid: 00000000000000000000000000000001, type: 3}\n  m_PrefabInstance: {fileID: 100}\n"));
+        // Ids of the cell's parts in Row.prefab.
+        let (rect, shelf) = (11 ^ 100, 12 ^ 100);
+        let mods = [
+            own(shelf, 2, "tags.Array.size", "4"),
+            own(shelf, 2, "'tags.Array.data[1]'", "'two\n\n        words'"),
+            own(shelf, 2, "'tags.Array.data[3]'", "d"),
+            own(shelf, 2, "other", ""),
+            own(rect, 2, "m_AnchorMin.y", "0"),
+            own(rect, 2, "m_AnchorMax.y", "0"),
+        ];
+        w("Shop.unity", 3, &place(300, 0, 2, &mods.concat()));
+        let mut index = Index::new(dir.clone());
+        index.refresh();
+        let scene = "Assets/Shop.unity";
+        let list = crate::query::overridden(&index, scene, None, None, None).unwrap();
+        assert!(list.starts_with("Assets/Shop.unity overrides 6 values on 1 objects."), "{list}");
+        for line in ["Row (&312), placed from Assets/Row.prefab:\n  /Cell (&", "    RectTransform.m_AnchorMin.y: 0  source: 0.6\n", "Shelf.tags (number of entries): 4  source: 3", "Shelf.tags[1]: \"two\\nwords\"  source: b", "Shelf.tags[3]: d  source: nothing stored", "Shelf.other: none  source: -> Row/Cell (RectTransform)"] {
+            assert!(list.contains(line), "{line}\n{list}");
+        }
+        let one = |field: &str| crate::query::values(&index, scene, Some("Cell"), None, Some(field), 10).unwrap();
+        assert!(one("count").ends_with("  count: 5\n    in Assets/Row.prefab: 5, overridden there\n    in Assets/Cell.prefab: 3\n"), "{}", one("count"));
+        assert!(one("anchorMin").ends_with("  anchorMin: (x 0, y 0), overridden in this file\n    in Assets/Cell.prefab: (x 0, y 0.6)\n"), "{}", one("anchorMin"));
+        let all = crate::query::values(&index, scene, Some("Cell"), None, None, 2).unwrap();
+        for line in ["m_AnchorMax: (x 1, y 0) * source: (x 1, y 0.9)", "tags: (4 items) * source: 3 items", "2 more items, some of them overridden in this file"] {
+            assert!(all.contains(line), "{line}\n{all}");
+        }
+        // What the add-on finds in a running game leads to the same places.
+        let cause = |object: &str, now: &str| crate::query::behind(&index, &[format!("{scene}\t{object}\tRectTransform\tm_AnchorMax={now}")]);
+        let told = cause("Row/Cell", "1 0");
+        let ends = "  m_AnchorMax: (x 1, y 0), overridden in this file\n    in Assets/Cell.prefab: (x 1, y 0.9)\nchange_preview with drop_override=true gives an overridden value back to the nested prefab.\n";
+        assert!(told.starts_with("Stored in Assets/Shop.unity / Row/Cell (&") && told.ends_with(ends), "{told}");
+        let told = cause("Row/Cell", "1 0.5");
+        assert!(told.contains("    BUT NOW it is (1, 0.5): it was changed"), "{told}");
+        let told = cause("Board/Cell(Clone)", "1 0.9");
+        assert_eq!(told, "Stored in Assets/Cell.prefab / Cell (&10), RectTransform:\n  m_AnchorMax: (x 1, y 0.9)\n");
+        for (object, why) in [("Row/Other", "Row/Other is not in Assets/Shop.unity under this name"), ("Board/New(Clone)/Icon", "no prefab is called New")] {
+            let told = cause(object, "1 0");
+            assert!(told.starts_with("Not found in a file: ") && told.contains(why), "{told}");
+        }
+        assert!(crate::query::behind(&index, &["\tRow/Cell\tRectTransform\tm_AnchorMax=1 0".into()]).contains("made by the game"));
+        let drop = |parts: &[(&str, &str)]| {
+            let changes: Vec<Change> = parts.iter().map(|(c, f)| Change { object: Some("Cell".into()), component: Some(c.to_string()), field: f.to_string(), value: None }).collect();
+            plan(&index, scene, &changes).map(|p| (String::from_utf8(p.after).unwrap(), p.items.join("\n")))
+        };
+        let before = std::fs::read_to_string(dir.join(scene)).unwrap();
+        let (after, said) = drop(&[("RectTransform", "anchorMin")]).unwrap();
+        assert_eq!(after, before.replace(&mods[4], ""));
+        assert!(said.starts_with("Row/Cell / RectTransform.m_AnchorMin: y 0 -> 0.6  (override removed"), "{said}");
+        let (after, said) = drop(&[("Shelf", "tags")]).unwrap();
+        assert_eq!(after, before.replace(&mods[..3].concat(), ""));
+        assert!(said.contains("tags: number of entries 4 -> 3, [1] two\\nwords -> b, [3] d -> gone"), "{said}");
+        let (after, _) = drop(&[("Shelf", "tags"), ("Shelf", "other"), ("RectTransform", "m_AnchorMin"), ("RectTransform", "m_AnchorMax")]).unwrap();
+        assert_eq!(after, before.replace(&format!("\n{}", mods.concat()), " []\n"));
+        for (field, why) in [("tags[3]", "Give back the whole list: tags"), ("tags.Array.size", "Give back the whole list: tags"), ("count", "does not override count of this Shelf. It gets its value from Assets/Row.prefab"), ("nothing", "no stored field")] {
+            let e = drop(&[("Shelf", field)]).unwrap_err();
+            assert!(e.contains(why), "{e}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn whole_colours_and_vectors_are_taken_apart() {
         let map = |l: &[(&str, &str)]| Node::Map(l.iter().map(|(k, v)| (k.to_string(), Node::scalar(*v))).collect());
@@ -1118,8 +1311,13 @@ mod tests {
                 out
             })
             .collect();
+        tally(&all, begun);
+    }
+
+    /// How often each outcome came up, with one example.
+    fn tally(all: &[(String, String)], begun: std::time::Instant) {
         let mut by: HashMap<&str, Vec<&str>> = HashMap::new();
-        for (r, w) in &all {
+        for (r, w) in all {
             by.entry(r).or_default().push(w);
         }
         let mut by: Vec<_> = by.into_iter().collect();
@@ -1128,6 +1326,65 @@ mod tests {
         for (r, w) in by.iter().take(60) {
             println!("{:6} {}\n         {}", w.len(), short(r, 260), short(w[0], 200));
         }
+    }
+
+    /// Removes every override of a real project in memory, one at a time, with
+    /// the group and the list it is in. Writes nothing into the project.
+    /// With CSUM_OUT=<folder> the results for CSUM_FILE=<asset> are kept there,
+    /// to be compared with what Unity makes of the same.
+    #[test]
+    #[ignore]
+    fn drop_everywhere() {
+        let root = PathBuf::from(std::env::var("CSUM_PROJECT").unwrap());
+        let (keep, only) = (std::env::var("CSUM_OUT").ok(), std::env::var("CSUM_FILE").ok());
+        let mut index = Index::new(root.clone());
+        index.refresh();
+        let mut files: Vec<&String> = index.files.keys().filter(|p| p.starts_with("Assets/") && holds_objects(p) && only.as_ref().is_none_or(|o| o == *p)).collect();
+        files.sort();
+        let step = std::env::var("CSUM_STEP").map_or(1, |s| s.parse().unwrap());
+        let begun = std::time::Instant::now();
+        let list = std::sync::Mutex::new(vec![]);
+        let all: Vec<(String, String)> = files
+            .par_iter()
+            .flat_map_iter(|p| {
+                let mut out = vec![];
+                let Ok(l) = Loader::new(&index).load(p) else { return out };
+                let src = std::fs::read(root.join(p)).unwrap();
+                let paths = l.paths();
+                for o in &l.objects {
+                    let mut fields: Vec<String> = vec![];
+                    for c in &o.overrides {
+                        let group = c.path.rsplit_once('.').map(|g| g.0).filter(|g| !g.ends_with(".Array"));
+                        let list = c.path.split_once(".Array.").map(|g| g.0);
+                        for f in [Some(c.path.as_str()), group, list].into_iter().flatten().filter(|f| !f.starts_with("managedReferences")) {
+                            if !fields.iter().any(|g| g == f) {
+                                fields.push(f.to_string());
+                            }
+                        }
+                    }
+                    for f in fields.into_iter().step_by(step).take_while(|_| begun.elapsed().as_secs() < 50) {
+                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| give_back(&index, p, &src, &l, o, &f)));
+                        let said = match &r {
+                            Ok(Ok(_)) => "ok".into(),
+                            Ok(Err(e)) => e.replace(&f, "<field>").replace(p.as_str(), "<file>"),
+                            Err(_) => "PANIC".into(),
+                        };
+                        if let (Some(dir), Ok(Ok((bytes, _)))) = (&keep, &r) {
+                            let mut list = list.lock().unwrap();
+                            std::fs::write(format!("{dir}/{}.txt", list.len()), bytes).unwrap();
+                            let go = if o.class == 1 { o.id } else { o.data.local_id("m_GameObject") };
+                            list.push(format!("{}\t{}\t{f}", paths[&go], if o.class == 1 { "GameObject".into() } else { type_name(&index, o) }));
+                        }
+                        out.push((said, format!("{p} &{} {} {f}", o.id, o.kind)));
+                    }
+                }
+                out
+            })
+            .collect();
+        if let Some(dir) = keep {
+            std::fs::write(format!("{dir}/list.txt"), list.into_inner().unwrap().join("\n")).unwrap();
+        }
+        tally(&all, begun);
     }
 
     fn collect(n: &Node, at: String, out: &mut Vec<(String, Value)>) {

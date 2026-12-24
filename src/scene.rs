@@ -14,8 +14,8 @@ pub struct Object {
     pub data: Node,
     /// Prefab this object comes from, when it is not defined in the file itself.
     pub from: Option<Rc<str>>,
-    /// Property paths changed by the outermost file.
-    pub overrides: Vec<String>,
+    /// Values changed by the outermost file.
+    pub overrides: Vec<Override>,
     /// Stand-in for an object whose real contents cannot be read.
     pub unreadable: bool,
     /// Prefab instance in this file that brings the object in, and the object's
@@ -25,6 +25,15 @@ pub struct Object {
     pub invented: bool,
 }
 
+/// A value that a file changes on an object of a prefab it places.
+#[derive(Debug, Clone)]
+pub struct Override {
+    /// Spelled as in the file, such as rewards.Array.data[2].amount.
+    pub path: String,
+    /// What the placed prefab holds there. None: it stores nothing there.
+    pub source: Option<Node>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Loaded {
     pub path: String,
@@ -32,6 +41,8 @@ pub struct Loaded {
     pub notes: Vec<String>,
     /// Source prefab when the file is a variant.
     pub variant_of: Option<String>,
+    /// Prefab instances in this file, and the prefab each one places.
+    pub places: HashMap<i64, String>,
     pub pos: HashMap<i64, usize>,
     pub children: HashMap<i64, Vec<i64>>,
     pub components: HashMap<i64, Vec<i64>>,
@@ -82,6 +93,20 @@ impl<'a> Loader<'a> {
         let l = Rc::new(r?);
         self.cache.insert(path.to_string(), l.clone());
         Ok(l)
+    }
+
+    /// The object in each prefab it comes from: first the one that was placed,
+    /// last the one that stores the object itself.
+    pub fn levels(&mut self, l: &Loaded, o: &Object) -> Vec<(Rc<Loaded>, i64)> {
+        let below = |l: &Loaded, o: &Object| o.origin.and_then(|(i, id)| Some((l.places.get(&i)?.clone(), id)));
+        let mut out = vec![];
+        let mut next = below(l, o);
+        while let Some((path, id)) = next {
+            let Ok(l) = self.load(&path) else { break };
+            next = l.object(id).and_then(|o| below(&l, o));
+            out.push((l, id));
+        }
+        out
     }
 
     fn build(&mut self, path: &str) -> Result<Loaded, String> {
@@ -248,7 +273,9 @@ impl<'a> Loader<'a> {
             });
             ids.insert(o.id, id);
         }
+        out.places.insert(inst.id, source.path.clone());
         let map = |id: i64| ids[&id];
+        let here = |id: i64| source.pos.contains_key(&id).then(|| map(id));
         let label: Rc<str> = source.path.as_str().into();
         let mut copy: BTreeMap<usize, Object> = BTreeMap::new();
         for (i, o) in source.objects.iter().enumerate() {
@@ -256,7 +283,7 @@ impl<'a> Loader<'a> {
                 continue;
             }
             let mut o = o.clone();
-            remap(&mut o.data, &|id| source.pos.contains_key(&id).then(|| map(id)));
+            remap(&mut o.data, &here);
             o.origin = Some((inst.id, o.id));
             o.invented |= invented.contains(&o.id);
             o.id = map(o.id);
@@ -273,7 +300,8 @@ impl<'a> Loader<'a> {
             let (Some(target), Some(path)) = (m.get("target").and_then(Node::as_ref), m.str("propertyPath")) else {
                 continue;
             };
-            let Some(o) = source.pos.get(&target.file_id).and_then(|i| copy.get_mut(i)) else {
+            let at = source.pos.get(&target.file_id);
+            let Some((i, o)) = at.and_then(|i| Some((*i, copy.get_mut(i)?))) else {
                 unused += 1;
                 continue;
             };
@@ -282,7 +310,9 @@ impl<'a> Loader<'a> {
             if o.unreadable {
                 failed.push(format!("{path} on an object that cannot be read"));
             } else if set_property(&mut o.data, path, value, object.cloned()) {
-                o.overrides.push(path.to_string());
+                let mut before = stored(&source.objects[i].data, path);
+                before.iter_mut().for_each(|n| remap(n, &here));
+                o.overrides.push(Override { path: path.to_string(), source: before });
             } else {
                 failed.push(format!("{}.{path}", o.kind));
             }
@@ -343,6 +373,41 @@ fn set_key(n: &mut Node, key: &str, value: Node) {
     } else if let Node::Map(m) = n {
         m.push((key.to_string(), value));
     }
+}
+
+/// Whether an override path is this field or lies in it.
+pub fn within(path: &str, field: &str) -> bool {
+    path.strip_prefix(field).is_some_and(|r| r.is_empty() || r.starts_with('.'))
+}
+
+/// The value an override path stands for, without that override.
+pub fn stored(root: &Node, path: &str) -> Option<Node> {
+    if let Some(rest) = path.strip_prefix("managedReferences[") {
+        let (rid, rest) = rest.split_once(']')?;
+        let all = root.get("references")?.get("RefIds")?;
+        let r = all.items().iter().find(|r| r.str("rid") == Some(rid))?;
+        return match rest.strip_prefix('.') {
+            Some(rest) => stored(r.get("data")?, rest),
+            None => r.get("type").cloned(),
+        };
+    }
+    let mut at = root;
+    let mut rest = path;
+    while !rest.is_empty() {
+        if rest == "Array.size" {
+            return Some(Node::scalar(at.items().len().to_string()));
+        }
+        if let Some(r) = rest.strip_prefix("Array.data[") {
+            let (i, tail) = r.split_once(']')?;
+            at = at.items().get(i.parse::<usize>().ok()?)?;
+            rest = tail.strip_prefix('.').unwrap_or(tail);
+            continue;
+        }
+        let (key, tail) = rest.split_once('.').unwrap_or((rest, ""));
+        at = at.get(key)?;
+        rest = tail;
+    }
+    Some(at.clone())
 }
 
 /// Applies one override. False when the path does not fit the data.
@@ -564,6 +629,20 @@ mod tests {
         assert!(set_property(&mut n, "managedReferences[12].Label", Node::scalar("new"), None));
         let r = &n.get("references").unwrap().get("RefIds").unwrap().items()[0];
         assert_eq!(r.get("data").unwrap().str("Label"), Some("new"));
+        assert_eq!(stored(&n, "managedReferences[12].Label").unwrap().text(), Some("new"));
+    }
+
+    #[test]
+    fn values_are_found_by_override_path() {
+        let n = node("a: {x: 1, y: 2}\nlist:\n- name: p\n  tags:\n  - u\n  - v\nempty:\n");
+        let text = |p: &str| stored(&n, p).and_then(|n| n.text().map(str::to_string));
+        assert_eq!(text("a.y").as_deref(), Some("2"));
+        assert_eq!(text("list.Array.size").as_deref(), Some("1"));
+        assert_eq!(text("list.Array.data[0].tags.Array.data[1]").as_deref(), Some("v"));
+        assert_eq!(text("empty.Array.size").as_deref(), Some("0"));
+        for missing in ["a.z", "list.Array.data[1].name", "other"] {
+            assert!(stored(&n, missing).is_none());
+        }
     }
 
     #[test]

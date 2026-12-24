@@ -38,6 +38,9 @@ pub struct Answer {
     pub notes: Vec<String>,
     #[serde(default)]
     pub references: Vec<String>,
+    /// Stored values that keep something from being seen, see query::behind.
+    #[serde(default)]
+    pub causes: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -46,6 +49,9 @@ pub struct Element {
     pub kind: String,
     pub label: String,
     pub problem: String,
+    /// It can be clicked, but not be seen: why.
+    #[serde(default)]
+    pub unseen: String,
 }
 
 impl Answer {
@@ -70,31 +76,52 @@ pub struct Game {
     before: Mutex<Option<Files>>,
 }
 
+/// Why a request was of no use.
+struct Refused {
+    /// Unity was busy, so the same request may do later.
+    later: bool,
+    why: String,
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Self {
+        Refused { later: false, why }
+    }
+}
+
 /// Sends one request to the add-on of an open editor.
-pub fn ask(root: &Path, mut body: Value, finish: Duration, job: Option<&Job>) -> Result<Answer, String> {
+pub fn ask(root: &Path, body: Value, finish: Duration, job: Option<&Job>) -> Result<Answer, String> {
+    request(root, body, finish, job).map_err(|r| r.why)
+}
+
+fn request(root: &Path, mut body: Value, finish: Duration, job: Option<&Job>) -> Result<Answer, Refused> {
     let pid = match unity::state(root)? {
         State::Open(pid) => pid,
-        State::Batch(pid) => return Err(format!("A windowless Unity (process {pid}) is using this project. Try again when it is done.")),
-        State::Closed => return Err("This project is not open in Unity. play_mode with action=start opens it.".into()),
+        State::Batch(pid) => return Err(format!("A windowless Unity (process {pid}) is using this project. Try again when it is done.").into()),
+        State::Closed => return Err("This project is not open in Unity. play_mode with action=start opens it.".to_string().into()),
     };
     let bridge = Bridge::new(root);
     let stop = || job.is_some_and(Job::cancelled);
-    let beat = bridge.ready(pid, Duration::from_secs(60), &stop).ok_or(
-        "This project is open in Unity, but the csunitymcp add-on is not answering. Either it is not installed, or Unity is busy or showing a dialog. Nothing was done.",
-    )?;
+    let beat = bridge.ready(pid, Duration::from_secs(60), &stop).ok_or(Refused {
+        later: true,
+        why: "This project is open in Unity, but the csunitymcp add-on is not answering. Either it is not installed, or Unity is busy or showing a dialog. Nothing was done.".into(),
+    })?;
     let code = body["op"].as_str().is_some_and(|o| o.starts_with("code"));
     if !beat.can_play || code && !beat.can_run_code {
-        return Err("The csunitymcp package in this Unity project is too old for this. Update it in Window > CSUnityMCP.".into());
+        return Err("The csunitymcp package in this Unity project is too old for this. Update it in Window > CSUnityMCP.".to_string().into());
     }
     body["scene"] = body.get("scene").cloned().unwrap_or(json!(""));
-    let a: Answer = bridge.exchange(pid, "ask.json", "answer.json", body, finish, &stop).map_err(|m| match m {
-        Miss::Busy => "Unity has not finished an earlier request yet. Try again.".to_string(),
-        Miss::Withdrawn => "Unity did not react, so the request was withdrawn. It may be busy or showing a dialog.".into(),
-        Miss::Unconfirmed => "Unity took the request but has not confirmed it. It may be loading or showing a dialog. play_mode with action=status tells more.".into(),
-        Miss::Gone => "Unity was closed or crashed meanwhile. console_log shows the last messages.".into(),
-        Miss::Failed(e) => format!("cannot reach the add-on: {e}"),
+    let a: Answer = bridge.exchange(pid, "ask.json", "answer.json", body, finish, &stop).map_err(|m| Refused {
+        later: matches!(m, Miss::Busy | Miss::Withdrawn | Miss::Unconfirmed),
+        why: match m {
+            Miss::Busy => "Unity has not finished an earlier request yet. Try again.".to_string(),
+            Miss::Withdrawn => "Unity did not react, so the request was withdrawn. It may be busy or showing a dialog.".into(),
+            Miss::Unconfirmed => "Unity took the request but has not confirmed it. It may be loading or showing a dialog. play_mode with action=status tells more.".into(),
+            Miss::Gone => "Unity was closed or crashed meanwhile. console_log shows the last messages.".into(),
+            Miss::Failed(e) => format!("cannot reach the add-on: {e}"),
+        },
     })?;
-    if a.status == "done" { Ok(a) } else { Err(a.message) }
+    if a.status == "done" { Ok(a) } else { Err(a.message.into()) }
 }
 
 const SHORT: Duration = Duration::from_secs(40);
@@ -221,9 +248,77 @@ pub fn film(root: &Path, frames: u32, seconds: f64, click: Option<String>) -> Re
     Ok((format!("{} of {frames} pictures over {seconds} s{what}, each with its real time.{few}\n{}", a.text, a.describe()), sheet(root)?))
 }
 
-/// Real sizes of a UI object and what is in it.
-pub fn measure(root: &Path, target: &str) -> Result<String, String> {
-    ask(root, json!({"op": "measure", "target": target}), SHORT, None).map(|a| a.text)
+/// Real sizes of a UI object and what is in it, and which stored values keep
+/// parts of it from being seen.
+pub fn measure(root: &Path, target: &str) -> Result<(String, Vec<String>), String> {
+    ask(root, json!({"op": "measure", "target": target}), SHORT, None).map(|a| (a.text, a.causes))
+}
+
+/// Whether something has not moved, grown or faded in between two looks: x and y
+/// in pixels, the scale both ways, and how strongly it is drawn.
+fn rests(before: &str, now: &str) -> bool {
+    let read = |t: &str| t.split(' ').filter_map(|n| n.parse::<f64>().ok()).collect::<Vec<_>>();
+    let (a, b) = (read(before), read(now));
+    a.len() == b.len() && a.iter().zip(&b).enumerate().all(|(i, (a, b))| (a - b).abs() <= if i < 2 { 2.0 } else { 0.03 * a.abs().max(b.abs()) })
+}
+
+/// Looks again and again until something is so in the running game.
+pub fn wait(job: &Job, root: &Path, until: &str, target: &str, limit: Duration) -> Result<String, String> {
+    let from = last_log(root);
+    let begun = Instant::now();
+    let mut why;
+    let mut first = true;
+    // Since when it has been so, and since when it has stood where it is.
+    let (mut so, mut still): (Option<Instant>, Option<(String, Instant)>) = (None, None);
+    loop {
+        match request(root, json!({"op": "look", "text": until, "target": target}), Duration::from_secs(10), Some(job)) {
+            _ if job.cancelled() => return Ok("Waiting was cancelled. The game goes on.".into()),
+            Ok(a) if a.how == "yes" => {
+                let since = *so.get_or_insert_with(Instant::now);
+                if still.as_ref().is_none_or(|s| !rests(&s.0, &a.message)) {
+                    still = Some((a.message.clone(), Instant::now()));
+                }
+                // What slides, pops or fades in can be used once that is over. Some
+                // things never rest.
+                let steady = a.message.is_empty() || still.as_ref().is_some_and(|s| s.1.elapsed() > Duration::from_millis(250));
+                if steady || since.elapsed() > Duration::from_secs(3) {
+                    let what = match until {
+                        "gone" => format!("Gone: {}", a.text),
+                        "scene" => format!("Loaded: {}", a.text),
+                        "usable" => format!("Usable: {}", a.text),
+                        _ => format!("To be seen: {}", a.text),
+                    };
+                    let how = if !steady {
+                        ". It keeps moving"
+                    } else if first && until == "gone" {
+                        ". It was so from the start; for something that is still to come, wait until it is shown first"
+                    } else {
+                        ""
+                    };
+                    return Ok(format!("{what}{how}.\n{}\n{}", a.describe(), problems(root, from)));
+                }
+                why = format!("{} is there, but still moves or fades in", a.text);
+            }
+            Ok(a) => {
+                (so, still) = (None, None);
+                why = a.text;
+            }
+            Err(r) if !r.later => return Err(format!("{}\n{}", r.why, problems(root, from))),
+            Err(r) => why = r.why,
+        }
+        first = false;
+        if begun.elapsed() >= limit {
+            break;
+        }
+        job.note(format!("not so yet: {why}"));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let now = ask(root, json!({"op": "ui"}), SHORT, None).map(|a| {
+        let ready: Vec<&str> = a.elements.iter().filter(|e| e.problem.is_empty()).map(|e| e.path.as_str()).collect();
+        let more = if ready.len() > 10 { format!(" and {} more", ready.len() - 10) } else { String::new() };
+        format!("{}\nCan be used now: {}{more}", a.describe(), if ready.is_empty() { "nothing".into() } else { ready[..ready.len().min(10)].join(", ") })
+    });
+    Err(format!("NOT SO after {:.0} s: {why}\n{}\n{}", begun.elapsed().as_secs_f64(), now.unwrap_or_else(|e| e), problems(root, from)))
 }
 
 pub fn elements(root: &Path, contains: Option<&str>) -> Result<String, String> {
@@ -236,7 +331,13 @@ pub fn elements(root: &Path, contains: Option<&str>) -> Result<String, String> {
     for e in ready.iter().chain(&other).take(120) {
         let label = e.label.replace('\n', " ");
         let label = if label.is_empty() { String::new() } else { format!(" \"{}\"", label.chars().take(60).collect::<String>()) };
-        let why = if e.problem.is_empty() { String::new() } else { format!("  [{}]", e.problem) };
+        let why = if !e.problem.is_empty() {
+            format!("  [{}]", e.problem)
+        } else if !e.unseen.is_empty() {
+            format!("  (reacts, but cannot be seen: {})", e.unseen)
+        } else {
+            String::new()
+        };
         let _ = writeln!(out, "{} ({}){label}{why}", e.path, e.kind);
     }
     if ready.len() + other.len() > 120 {
@@ -249,11 +350,12 @@ pub fn act(root: &Path, op: &str, target: Option<String>, text: Option<String>, 
     let from = last_log(root);
     let (x, y) = at.unwrap_or_default();
     let name = target.clone().unwrap_or(format!("position {x:.0}, {y:.0}"));
-    ask(root, json!({"op": op, "target": target.unwrap_or_default(), "text": text.unwrap_or_default(), "at": at.is_some(), "x": x, "y": y, "theirs": theirs}), SHORT, None)?;
+    let a = ask(root, json!({"op": op, "target": target.unwrap_or_default(), "text": text.unwrap_or_default(), "at": at.is_some(), "x": x, "y": y, "theirs": theirs}), SHORT, None)?;
+    let remark = if a.text.is_empty() { String::new() } else { format!("\n{}", a.text) };
     // Give the game a moment to react, so errors it causes are reported here.
     std::thread::sleep(Duration::from_millis(900));
     let after = status(root).unwrap_or_else(|e| e);
-    Ok(format!("Done: {op} {name}\n{after}\n{}", problems(root, from)))
+    Ok(format!("Done: {op} {name}{remark}\n{after}\n{}", problems(root, from)))
 }
 
 const PACKAGE: &str = "com.csunitymcp.testbridge";
@@ -562,6 +664,16 @@ mod tests {
         let mut out = String::new();
         show(&[l(1, "a", stack), l(2, "b", "  at X.Y () in C:\\g\\Assets\\X.cs:7 "), l(3, "a", stack)], 9, false, &mut out);
         assert_eq!(out, "ERROR: b  (x2)  at Assets/X.cs:7\nERROR: a  (x4)  at Assets/Script/My Shop/Shop.cs:42\n");
+    }
+
+    #[test]
+    fn what_slides_pops_or_fades_in_does_not_rest() {
+        assert!(rests("100 200 1 1 1", "101 199 1.02 1 1"));
+        for now in ["100 210 1 1 1", "100 200 1.1 1.1 1", "100 200 1 1 0.8", "100 200 1 1", ""] {
+            assert!(!rests("100 200 1 1 1", now), "{now}");
+        }
+        // The first step out of nothing counts, however small.
+        assert!(!rests("100 200 0 0 1", "100 200 0.01 0.01 1"));
     }
 
     #[test]
