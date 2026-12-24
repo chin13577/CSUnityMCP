@@ -10,7 +10,7 @@ You need Windows, Unity 6 (tested with 6000.5), [git](https://git-scm.com/downlo
 
 1. Add this line to `dependencies` in `Packages/manifest.json`, then switch to Unity and let it load the package:
    ```json
-   "com.csunitymcp.testbridge": "https://github.com/chin13577/CSUnityMCP.git?path=/unity/com.csunitymcp.testbridge#v0.4.2",
+   "com.csunitymcp.testbridge": "https://github.com/chin13577/CSUnityMCP.git?path=/unity/com.csunitymcp.testbridge#v0.4.3",
    ```
 2. In Unity, open `Window > CSUnityMCP` and click **Install server**.
 3. Click **Copy MCP settings for this project** and paste the result into `.mcp.json` in the project folder.
@@ -66,7 +66,7 @@ Remove `csunitymcp` from `.mcp.json`, remove the `com.csunitymcp.testbridge` lin
 
 ## Playing the game
 - The game connects to the server and uses the account that the project is set up with. Use a test account.
-- It does not start while there is unsaved work, and it does not stop a game that you started or press buttons in it.
+- It does not start while there is unsaved work. It never presses buttons in a game that you started, and stops that game only if you clearly said so or agree when asked (`ask_user`). Stopping loses what is going on in that game.
 - The game keeps running while Unity is in the background or minimised, and your mouse is not used.
 - A Unity editor that the server opened closes when the session ends, unless you have started using its window or it has unsaved work.
 - Only things that receive uGUI events can be pressed. Dragging, holding, the keyboard and UI Toolkit are not supported yet.

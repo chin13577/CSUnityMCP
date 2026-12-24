@@ -12,13 +12,17 @@ namespace CSUnityMCP
 {
     /// Starts and stops Play Mode, takes pictures of the Game view and uses the
     /// game's UI on request from csunitymcp. A game the user started is only
-    /// looked at, never stopped or touched.
+    /// looked at, and stopped only when the user has agreed to that.
     [InitializeOnLoad]
     static class GameControl
     {
         [Serializable] class Ask
         {
             public string id, op, scene, target, text;
+            /// The user agreed to stop a game they started.
+            public bool theirs;
+            /// A new game is to be started after this one.
+            public bool again;
             public bool at;
             public float x, y, seconds;
             public long timeMs;
@@ -65,6 +69,10 @@ namespace CSUnityMCP
         }
 
         internal static bool Working => Step != "";
+        /// How to go on while a game is running.
+        internal static string HowToStop => Ours ? " play_mode stop ends it."
+            : " The user started it: if they agree, play_mode stop with ask_user ends it.";
+
         static bool Ours => SessionState.GetBool(OursKey, false);
         static bool Playing => EditorApplication.isPlayingOrWillChangePlaymode;
         static bool Busy => EditorApplication.isCompiling || EditorApplication.isUpdating;
@@ -297,7 +305,7 @@ namespace CSUnityMCP
             if (!EditorApplication.isPlaying)
                 Reply("refused", "The game is not running. Start it with play_mode first.");
             else if (!Ours)
-                Reply("refused", "The user started this game, so it was left alone. Pictures and console messages are still available.");
+                Reply("refused", "This game was left alone. Pictures and console messages are still available." + HowToStop);
             else
                 return false;
             return true;
@@ -307,7 +315,7 @@ namespace CSUnityMCP
         {
             var unsaved = TestBridge.Unsaved();
             if (Playing)
-                Reply("refused", Ours ? "The game is already running." : "The user is already running the game. It was left alone.");
+                Reply("refused", Ours ? "The game is already running." : "The game is already running and was left alone." + HowToStop + " play_mode start with ask_user also starts a new one.");
             else if (TestBridge.Testing)
                 Reply("refused", "Unity is running tests for csunitymcp.");
             else if (unsaved.Length > 0)
@@ -351,8 +359,11 @@ namespace CSUnityMCP
         {
             if (!Playing)
                 Reply("done", "The game was not running.");
-            else if (!Ours)
-                Reply("refused", "The user started this game, so it was not stopped.");
+            else if (!Ours && !Current.theirs)
+                Reply("refused", "The game was not stopped." + HowToStop);
+            else if (Current.again && TestBridge.Unsaved() is var unsaved && unsaved.Length > 0)
+                Reply("refused", "Unity has unsaved work in " + string.Join(", ", unsaved)
+                    + ", so no new game could be started. The running one was left alone, and nothing was saved or discarded.");
             else
             {
                 Step = "leave";

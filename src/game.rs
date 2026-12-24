@@ -122,8 +122,10 @@ impl Game {
         Ok(out)
     }
 
-    pub fn stop(&self, root: &Path) -> Result<String, String> {
-        let a = ask(root, json!({"op": "stop"}), Duration::from_secs(90), None)?;
+    /// `theirs`: the user agreed to stop a game they started themselves.
+    /// `again`: only if a new one can be started after it.
+    pub fn stop(&self, root: &Path, theirs: bool, again: bool) -> Result<String, String> {
+        let a = ask(root, json!({"op": "stop", "theirs": theirs, "again": again}), Duration::from_secs(90), None)?;
         let mut out = if a.message.is_empty() { "The game was stopped.\n".to_string() } else { format!("{}\n", a.message) };
         if let Some(before) = self.before.lock().unwrap_or_else(|e| e.into_inner()).take() {
             std::thread::sleep(Duration::from_millis(500));
@@ -145,6 +147,14 @@ impl Game {
             std::thread::sleep(Duration::from_millis(300));
         }
         Ok("Unity is closing, but has not ended yet.".into())
+    }
+}
+
+/// Whether a game is running that the user started.
+pub fn users_own(root: &Path) -> Result<bool, String> {
+    match unity::state(root)? {
+        State::Closed => Ok(false),
+        _ => ask(root, json!({"op": "status"}), SHORT, None).map(|a| a.playing && !a.ours),
     }
 }
 
@@ -409,14 +419,59 @@ fn problems(root: &Path, from: u32) -> String {
     out
 }
 
-/// Everything the console got since `from`.
+/// Whether two messages are the same sentence about different things: most of
+/// the words are equal at the start and the end, once quoted names, paths and
+/// numbers are left out.
+fn alike(a: &str, b: &str) -> bool {
+    a == b || {
+        let (a, b): (Vec<&str>, Vec<&str>) = (a.split_whitespace().collect(), b.split_whitespace().collect());
+        let least = a.len().min(b.len());
+        let start = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+        let end = a.iter().rev().zip(b.iter().rev()).take(least - start).take_while(|(x, y)| x == y).count();
+        start + end >= 4 && (start + end) * 10 >= a.len().max(b.len()) * 7
+    }
+}
+
+/// Warnings, one line for each kind of message.
+fn show_warnings(lines: &[Line], limit: usize, out: &mut String) {
+    let names = regex::Regex::new(r#"'[^']*'|"[^"]*"|\S*[/\\]\S*|\d+"#).unwrap();
+    let mut groups: Vec<(String, &Line, u32)> = vec![];
+    for l in lines {
+        let shape = names.replace_all(l.message.lines().next().unwrap_or(""), "*").into_owned();
+        match groups.iter_mut().find(|(s, _, _)| alike(s, &shape)) {
+            Some((_, _, c)) => *c += l.count,
+            None => groups.push((shape, l, l.count)),
+        }
+    }
+    groups.sort_by_key(|g| std::cmp::Reverse(g.2));
+    for (_, l, count) in groups.iter().take(limit) {
+        let more = if *count > 1 { format!("  (and {} more like it)", count - 1) } else { String::new() };
+        let place = place(l).map_or(String::new(), |p| format!("  at {p}"));
+        let _ = writeln!(out, "WARNING: {}{place}{more}", short(l.message.trim(), 300));
+    }
+    if groups.len() > limit {
+        let _ = writeln!(out, "... {} other kinds of warnings; console_log with all=true shows them", groups.len() - limit);
+    }
+}
+
+fn short(text: &str, most: usize) -> String {
+    let cut: String = text.chars().take(most).collect();
+    if cut.len() < text.len() { cut + "..." } else { cut }
+}
+
+/// Everything the console got since `from`: errors and logs one by one,
+/// warnings by kind, so that they do not push the others out.
 pub fn messages(root: &Path, from: u32) -> String {
     let lines: Vec<Line> = read(root).unwrap_or_default().into_iter().filter(|l| l.n > from).collect();
     if lines.is_empty() {
         return "Console: nothing new\n".into();
     }
     let mut out = "Console:\n".to_string();
-    show(&lines, 20, false, &mut out);
+    let (warnings, others): (Vec<Line>, Vec<Line>) = lines.into_iter().partition(|l| l.kind == "Warning");
+    let (errors, logs): (Vec<Line>, Vec<Line>) = others.into_iter().partition(is_problem);
+    show(&errors, 20, false, &mut out);
+    show(&logs, 20, false, &mut out);
+    show_warnings(&warnings, 5, &mut out);
     out
 }
 
@@ -458,6 +513,23 @@ mod tests {
         let mut out = String::new();
         show(&[l(1, "a", stack), l(2, "b", "  at X.Y () in C:\\g\\Assets\\X.cs:7 "), l(3, "a", stack)], 9, false, &mut out);
         assert_eq!(out, "ERROR: b  (x2)  at Assets/X.cs:7\nERROR: a  (x4)  at Assets/Script/My Shop/Shop.cs:42\n");
+    }
+
+    #[test]
+    fn warnings_about_different_things_become_one_line() {
+        let l = |n, m: &str| Line { n, count: 1, time_ms: 0, kind: "Warning".into(), message: m.into(), stack: "".into(), playing: false };
+        let mut out = String::new();
+        let all = [
+            l(1, "Atlas Icons is using compressed format, which may look bad"),
+            l(2, "Shader 'A/B' has 3 errors"),
+            l(3, "Atlas Big Buttons is using compressed format, which may look bad"),
+            l(4, "Shader \"C D\" has 12 errors"),
+            l(5, "Atlas Map is using compressed format, which may look bad"),
+            l(6, "Something else"),
+        ];
+        show_warnings(&all, 2, &mut out);
+        assert_eq!(out, "WARNING: Atlas Icons is using compressed format, which may look bad  (and 2 more like it)\nWARNING: Shader 'A/B' has 3 errors  (and 1 more like it)\n... 1 other kinds of warnings; console_log with all=true shows them\n");
+        assert!(!alike("Cannot open file", "Cannot close file") && !alike("a", "b"));
     }
 
     #[test]

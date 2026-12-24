@@ -41,17 +41,27 @@ pub fn plan(index: &Index, asset: &str, changes: &[Change]) -> Result<Plan, Stri
     let mut bytes = before.clone();
     let mut report = format!("{path}\n");
     let mut items = vec![];
+    let mut whole: Vec<String> = vec![];
     for (i, c) in changes.iter().enumerate() {
-        let (next, what, notes) = one(index, &path, &bytes, c).map_err(|e| match changes.len() {
+        let (next, what, mut notes) = one(index, &path, &bytes, c).map_err(|e| match changes.len() {
             1 => e,
             _ => format!("Change {} ({}): {e}\nNone of the changes were prepared.", i + 1, c.field),
         })?;
         let _ = writeln!(report, "{what}");
         items.push(if notes.is_empty() { what } else { format!("{what} (note: {})", notes.join(" ")) });
+        for f in notes.extract_if(.., |n| n.starts_with(WHOLE)) {
+            let f = f[WHOLE.len()..].to_string();
+            if !whole.contains(&f) {
+                whole.push(f);
+            }
+        }
         for n in notes {
             let _ = writeln!(report, "  Note: {n}");
         }
         bytes = next;
+    }
+    if !whole.is_empty() {
+        let _ = writeln!(report, "  Note: without a fraction until now: {}. If one of them only takes whole numbers, Unity will drop the fraction.", whole.join(", "));
     }
     if bytes == before {
         return Err("The file already holds these values; there is nothing to change.".into());
@@ -220,13 +230,99 @@ fn load(index: &Index, path: &str, bytes: &[u8]) -> Result<std::rc::Rc<Loaded>, 
     loader.load(path)
 }
 
-fn one(index: &Index, path: &str, src: &[u8], c: &Change) -> Result<Changed, String> {
+/// Marks a note that names a field, so that all of these become one note.
+const WHOLE: &str = "whole:";
+
+fn one(index: &Index, path: &str, src: &[u8], c: &Change) -> Result<(Vec<u8>, String, Vec<String>), String> {
     let l = load(index, path, src)?;
     let o = target(index, &l, c.object.as_deref(), c.component.as_deref())?;
-    change(index, path, src, &l, o, &c.field, &c.value)
+    let parts = match canonical(&o.data, &c.field) {
+        Some((field, old)) => parts(&field, old, &c.value)?.map(|p| (field, p)),
+        None => None,
+    };
+    let Some((field, parts)) = parts else {
+        let (out, w, notes) = change(index, path, src, &l, o, &c.field, &c.value)?;
+        return Ok((out, format!("{}{}: {} -> {}{}", w.whose, w.field, w.from, w.to, w.after), notes));
+    };
+    let mut bytes = src.to_vec();
+    let (mut said, mut notes, mut ends) = (vec![], vec![], (String::new(), ""));
+    for (part, value) in &parts {
+        // Read again each time, because the bytes before may have moved.
+        let l = load(index, path, &bytes)?;
+        let o = l.object(o.id).ok_or("That object cannot be read any more.")?;
+        let (next, w, n) = change(index, path, &bytes, &l, o, part, value)?;
+        ends = (w.whose, w.after);
+        // Without this, a nested prefab would get an override for an equal value.
+        if w.from != w.to {
+            said.push(format!("{} {} -> {}", part[field.len()..].trim_start_matches('.'), w.from, w.to));
+            notes.extend(n);
+            bytes = next;
+        }
+    }
+    let said = if said.is_empty() { "already holds this value".into() } else { said.join(", ") };
+    Ok((bytes, format!("{}{field}: {said}{}", ends.0, ends.1), notes))
 }
 
-type Changed = (Vec<u8>, String, Vec<String>);
+/// The single values in a value for a whole colour, vector or other group.
+/// None: the field or the value is not a group.
+fn parts(field: &str, old: &Node, v: &Value) -> Result<Option<Vec<(String, Value)>>, String> {
+    let Node::Map(m) = old else { return Ok(None) };
+    if old.as_ref().is_some() {
+        return Ok(None);
+    }
+    let own: Vec<&(String, Node)> = m.iter().filter(|(k, _)| k != "serializedVersion").collect();
+    let names: Vec<&str> = own.iter().map(|(k, _)| k.as_str()).collect();
+    let given: Vec<(String, Value)> = match v {
+        Value::Object(o) => o.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        Value::Array(a) if own.iter().all(|(_, n)| n.text().is_some()) => {
+            if a.len() != names.len() {
+                return Err(format!("{field} needs {} values ({}), not {}.", names.len(), names.join(", "), a.len()));
+            }
+            names.iter().map(|n| n.to_string()).zip(a.iter().cloned()).collect()
+        }
+        Value::String(s) if names == ["r", "g", "b", "a"] || names == ["rgba"] => {
+            let hex = s.strip_prefix('#').filter(|h| matches!(h.len(), 6 | 8) && h.bytes().all(|b| b.is_ascii_hexdigit()));
+            let hex = hex.ok_or(format!("{field} is a colour: give #RRGGBB, #RRGGBBAA or its values, not {v}."))?;
+            let bytes: Vec<u8> = (0..hex.len() / 2).filter_map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()).collect();
+            if names == ["rgba"] {
+                let mut all = own[0].1.text().and_then(|t| t.parse::<u32>().ok()).unwrap_or(u32::MAX).to_le_bytes();
+                all[..bytes.len()].copy_from_slice(&bytes);
+                vec![("rgba".into(), Value::from(u32::from_le_bytes(all)))]
+            } else {
+                let part = |b: &u8| fraction(*b as f64 / 255.0, true).parse::<f64>().map_or(Value::Null, Value::from);
+                names.iter().map(|n| n.to_string()).zip(bytes.iter().map(part)).collect()
+            }
+        }
+        _ => return Ok(None),
+    };
+    if given.is_empty() {
+        return Err(format!("No values were given for {field}. It has: {}", names.join(", ")));
+    }
+    let mut out = vec![];
+    for (name, v) in given {
+        let Some((key, node)) = canonical(old, &name).filter(|(k, _)| k != "serializedVersion") else {
+            return Err(format!("{field} has no \"{name}\". It has: {}", names.join(", ")));
+        };
+        // An entry of a list starts with its own dot.
+        let at = format!("{field}.{}", key.trim_start_matches('.'));
+        match parts(&at, node, &v)? {
+            Some(more) => out.extend(more),
+            None => out.push((at, v)),
+        }
+    }
+    Ok(Some(out))
+}
+
+/// How one change reads: whose field it is, its values, and a remark.
+struct What {
+    whose: String,
+    field: String,
+    from: String,
+    to: String,
+    after: &'static str,
+}
+
+type Changed = (Vec<u8>, What, Vec<String>);
 
 fn change(index: &Index, path: &str, src: &[u8], l: &Loaded, o: &Object, asked: &str, value: &Value) -> Result<Changed, String> {
     if o.unreadable {
@@ -261,7 +357,8 @@ fn change(index: &Index, path: &str, src: &[u8], l: &Loaded, o: &Object, asked: 
         return Err("The root of a prefab is always named after its file. Rename the file in Unity instead.".into());
     }
     let script = script_of(o);
-    let declared = script.and_then(|g| csharp::declared(index, g, &field));
+    let colour = || (last == "rgba").then_some(Kind::Whole { min: 0, max: u32::MAX.into() });
+    let declared = script.and_then(|g| csharp::declared(index, g, &field)).or_else(colour);
     let mut notes = vec![];
     let new = if let Some((_, block, _)) = &packed {
         New::Text(block.clone())
@@ -276,7 +373,7 @@ fn change(index: &Index, path: &str, src: &[u8], l: &Loaded, o: &Object, asked: 
     } else if let Some(t) = old.text() {
         New::Text(scalar(declared, &field, t, value, &mut notes)?)
     } else {
-        return Err(format!("{field} holds several values. Change one of them, such as {field}.x or {field}[0]."));
+        return Err(format!("{field} holds several values. Change one of them, such as {field}.x or {field}[0], or give a group such as {{\"x\": 1, \"y\": 2}}."));
     };
     let out = match o.origin {
         None => direct(src, o.id, &field, &new)?,
@@ -292,14 +389,13 @@ fn change(index: &Index, path: &str, src: &[u8], l: &Loaded, o: &Object, asked: 
         (_, Some(t)) => short(&t.replace('\n', "\\n"), 600),
         _ => String::new(),
     };
-    let what = format!(
-        "{}{kind}.{}: {} -> {}{}",
-        place.map(|p| format!("{p} / ")).unwrap_or_default(),
-        if packed.is_some() { asked } else { &field },
-        packed.as_ref().map_or_else(|| show(l, old), |p| p.2.0.clone()),
-        packed.as_ref().map_or_else(|| show(&after, &new.node()), |p| p.2.1.clone()),
-        if o.origin.is_some() { "  (override in this file; the nested prefab stays as it is)" } else { "" }
-    );
+    let what = What {
+        whose: format!("{}{kind}.", place.map(|p| format!("{p} / ")).unwrap_or_default()),
+        from: packed.as_ref().map_or_else(|| show(l, old), |p| p.2.0.clone()),
+        to: packed.as_ref().map_or_else(|| show(&after, &new.node()), |p| p.2.1.clone()),
+        after: if o.origin.is_some() { "  (override in this file; the nested prefab stays as it is)" } else { "" },
+        field: if packed.is_some() { asked.to_string() } else { field },
+    };
     Ok((out, what, notes))
 }
 
@@ -425,8 +521,9 @@ fn scalar(kind: Option<Kind>, field: &str, old: &str, v: &Value, notes: &mut Vec
                 Value::Bool(b) if old == "0" || old == "1" => Ok((*b as u8).to_string()),
                 Value::Number(_) if numeric => {
                     let n = number(v).ok_or("That number cannot be stored.")?;
-                    if n.contains('.') && !old.contains('.') {
-                        notes.push(format!("{field} holds {old} now. If it only takes whole numbers, Unity will drop the fraction."));
+                    // The parts of a colour always take fractions.
+                    if n.contains('.') && !old.contains('.') && ![".r", ".g", ".b", ".a"].iter().any(|c| field.ends_with(c)) {
+                        notes.push(format!("{WHOLE}{field}"));
                     }
                     Ok(n)
                 }
@@ -962,6 +1059,26 @@ mod tests {
         let shown = all.matches("Holder").count();
         assert!(all.contains(&format!("AND {} MORE", 50 - shown)), "{all}");
         assert_eq!(differences(b"a\n  n: 50\nb\n", b"a\n  n: 22\nb\n"), ["line 2: n: 50 -> n: 22"]);
+    }
+
+    #[test]
+    fn whole_colours_and_vectors_are_taken_apart() {
+        let map = |l: &[(&str, &str)]| Node::Map(l.iter().map(|(k, v)| (k.to_string(), Node::scalar(*v))).collect());
+        let colour = map(&[("r", "1"), ("g", "1"), ("b", "1"), ("a", "0.5")]);
+        let show = |n: &Node, v: Value| parts("c", n, &v).map(|p| p.map(|p| p.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ")));
+        let ok = |n: &Node, v: Value| show(n, v).unwrap().unwrap();
+        assert_eq!(ok(&colour, "#FF8000".into()), "c.r=1.0 c.g=0.5019608 c.b=0.0");
+        assert_eq!(ok(&colour, "#ff800000".into()), "c.r=1.0 c.g=0.5019608 c.b=0.0 c.a=0.0");
+        assert_eq!(ok(&colour, serde_json::json!([1, 0, 0.25, 1])), "c.r=1 c.g=0 c.b=0.25 c.a=1");
+        let packed = map(&[("serializedVersion", "2"), ("rgba", "2164260863")]);
+        assert_eq!(ok(&packed, "#010203".into()), format!("c.rgba={}", 0x80030201u32));
+        let two = Node::Map(vec![("top".into(), colour.clone()), ("size".into(), map(&[("x", "1"), ("y", "2")]))]);
+        assert_eq!(ok(&two, serde_json::json!({"size": {"y": 3}, "top": "#000000"})), "c.size.y=3 c.top.r=0.0 c.top.g=0.0 c.top.b=0.0");
+        for v in [serde_json::json!([1, 2]), "red".into(), serde_json::json!({}), serde_json::json!({"q": 1})] {
+            assert!(show(&colour, v).is_err());
+        }
+        assert_eq!(show(&colour, 1.into()), Ok(None));
+        assert_eq!(show(&map(&[("fileID", "0")]), serde_json::json!({"asset": "x"})), Ok(None));
     }
 
     #[test]

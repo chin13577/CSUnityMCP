@@ -28,21 +28,24 @@ const USINGS: [&str; 10] = [
 /// Puts the statements into a method. `using` lines at the top move out of it,
 /// and line numbers in messages stay those of the given code.
 fn wrap(code: &str) -> String {
-    let own = regex::Regex::new(r"^\s*using\s+(static\s+)?[\w.]+(\s*=\s*[\w.<>, ]+)?\s*;\s*(//.*)?$").unwrap();
+    let own = regex::Regex::new(r"^\s*using\s+(static\s+)?[\w.]+(\s*=\s*[\w.<>, ]+)?\s*;").unwrap();
     let mut head: Vec<String> = USINGS.iter().map(|s| s.to_string()).collect();
     let mut body = vec![];
     let mut top = true;
     for line in code.replace("\r\n", "\n").split('\n') {
-        if top && own.is_match(line) {
-            let line = line.trim().to_string();
-            if !head.contains(&line) {
-                head.push(line);
+        let mut rest = line;
+        while top && let Some(m) = own.find(rest) {
+            let using = m.as_str().trim().to_string();
+            if !head.contains(&using) {
+                head.push(using);
             }
-            body.push(String::new());
-            continue;
+            rest = &rest[m.end()..];
         }
-        top &= line.trim().is_empty() || line.trim_start().starts_with("//");
-        body.push(line.to_string());
+        let nothing = rest.trim().is_empty() || rest.trim_start().starts_with("//");
+        top &= nothing;
+        // Code after them keeps its column.
+        let taken = line[..line.len() - rest.len()].chars().count();
+        body.push(if taken > 0 && nothing { String::new() } else { " ".repeat(taken) + rest });
     }
     format!("{}\npublic static class CodeFromAI\n{{\npublic static object Run()\n{{\n#line 1 \"code\"\n{}\n#line hidden\nreturn null;\n}}\n}}\n", head.join("\n"), body.join("\n"))
 }
@@ -154,6 +157,10 @@ mod tests {
         assert!(head.contains("using System.Text;") && head.matches("using System.Linq;").count() == 1);
         assert_eq!(body.split("\n#line hidden").next().unwrap(), "// note\n\n\n\nusing (var s = File.OpenRead(\"x\")) { }\nreturn 1;");
         assert!(wrap("var a = 1;\nusing var s = X();").contains("var a = 1;\nusing var s = X();"));
+        let w = wrap("using TMPro; using UnityEngine.UI; // both\nusing System.Text; var a = 1; using var s = X();");
+        let (head, body) = w.split_once("#line 1 \"code\"\n").unwrap();
+        assert!(head.contains("using TMPro;\nusing UnityEngine.UI;\nusing System.Text;\n"));
+        assert!(body.starts_with(&format!("\n{} var a = 1; using var s = X();\n", " ".repeat(18))), "{body}");
         assert!(wrap("using var s = X();").contains("#line 1 \"code\"\nusing var s"));
     }
 }

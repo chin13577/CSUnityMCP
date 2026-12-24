@@ -27,7 +27,7 @@ namespace CSUnityMCP
         {
             const string Nothing = " Nothing was changed.";
             if (EditorApplication.isPlayingOrWillChangePlaymode)
-                return "Unity is in Play Mode. The game was not stopped." + Nothing;
+                return "Unity is in Play Mode. The game was not stopped." + Nothing + GameControl.HowToStop;
             var files = JsonUtility.FromJson<Listing>(File.ReadAllText(listFile)).files;
             var stage = PrefabStageUtility.GetCurrentPrefabStage();
             foreach (var f in files)

@@ -214,7 +214,7 @@ namespace CSUnityMCP
             if (!swap.path.StartsWith("Assets/") || Array.IndexOf(swap.path.Split('/', '\\'), "..") >= 0)
                 return "Only files in Assets can be changed." + Nothing;
             if (EditorApplication.isPlayingOrWillChangePlaymode)
-                return "Unity is in Play Mode. The game was not stopped." + Nothing;
+                return "Unity is in Play Mode. The game was not stopped." + Nothing + GameControl.HowToStop;
             if (Stage != "")
                 return "Unity is running tests for csunitymcp." + Nothing;
 
@@ -238,7 +238,7 @@ namespace CSUnityMCP
                     return $"Unity has unsaved work in {swap.path}, which is open in Prefab Mode. Save it or discard it first." + Nothing;
                 if (AssetDatabase.IsMainAssetAtPathLoaded(swap.path))
                     foreach (var asset in AssetDatabase.LoadAllAssetsAtPath(swap.path))
-                        if (asset != null && EditorUtility.IsDirty(asset))
+                        if (asset != null && EditorUtility.IsDirty(asset) && !CodeRunner.DrawnByFont(asset, swap.path))
                             return $"Unity has unsaved changes in {swap.path}. Save the project first." + Nothing;
             }
 
@@ -378,7 +378,7 @@ namespace CSUnityMCP
         {
             if (EditorApplication.isPlayingOrWillChangePlaymode)
             {
-                Finish("refused", "Unity is in Play Mode. No tests were run and the game was not stopped.", null);
+                Finish("refused", "Unity is in Play Mode. No tests were run and the game was not stopped." + GameControl.HowToStop, null);
                 return true;
             }
             var unsaved = Unsaved();

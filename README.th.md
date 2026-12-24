@@ -10,7 +10,7 @@ MCP server ที่ให้ AI (เช่น Claude Code) ทำงานก�
 
 1. เพิ่มบรรทัดนี้ใน `dependencies` ของ `Packages/manifest.json` แล้วกลับไปที่ Unity ให้โหลด package
    ```json
-   "com.csunitymcp.testbridge": "https://github.com/chin13577/CSUnityMCP.git?path=/unity/com.csunitymcp.testbridge#v0.4.2",
+   "com.csunitymcp.testbridge": "https://github.com/chin13577/CSUnityMCP.git?path=/unity/com.csunitymcp.testbridge#v0.4.3",
    ```
 2. ใน Unity เปิด `Window > CSUnityMCP` แล้วกด **Install server**
 3. กด **Copy MCP settings for this project** แล้ววางลงในไฟล์ `.mcp.json` ที่โฟลเดอร์ของโปรเจกต์
@@ -66,7 +66,7 @@ MCP server ที่ให้ AI (เช่น Claude Code) ทำงานก�
 
 ## การเล่นเกม
 - เกมต่อ server และใช้บัญชีตามที่โปรเจกต์ตั้งไว้ ควรใช้บัญชีทดสอบ
-- ไม่เริ่มเมื่อมีงานยังไม่ save ไม่หยุดและไม่กดปุ่มในเกมที่ผู้ใช้เริ่มเอง
+- ไม่เริ่มเมื่อมีงานยังไม่ save และไม่กดปุ่มในเกมที่ผู้ใช้เริ่มเอง หยุดเกมนั้นได้เฉพาะเมื่อผู้ใช้สั่งชัดหรือตอบตกลงตอนถูกถาม (`ask_user`) สิ่งที่เล่นค้างไว้จะหาย
 - เดินต่อได้แม้ Unity อยู่ข้างหลังหรือย่ออยู่ และไม่แตะเมาส์จริง
 - Unity ที่ MCP เปิดเองจะปิดเมื่อ session จบ เว้นแต่ผู้ใช้เข้ามาใช้หน้าต่างนั้นแล้วหรือมีงานยังไม่ save
 - กดได้เฉพาะสิ่งที่รับ event ของ UI (uGUI) ลาก, กดค้าง, คีย์บอร์ด และ UI Toolkit ยังไม่ได้

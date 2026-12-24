@@ -518,7 +518,7 @@ fn in_editor(job: &Job, root: &Path, pid: u32, play: bool, plan: &TestPlan) -> R
         std::thread::sleep(Duration::from_millis(200));
     };
     if beat.playing {
-        return Err("Unity is in Play Mode. No tests were run and the game was not stopped. Leave Play Mode, then ask again.".into());
+        return Err("Unity is in Play Mode. No tests were run and the game was not stopped. play_mode stop ends it; if the user started it, only when they agree, with ask_user.".into());
     }
     if !beat.unsaved.is_empty() {
         return Err(format!("Unity has unsaved work in {}. No tests were run and nothing was saved or discarded. Save it in Unity, then ask again.", beat.unsaved.join(", ")));

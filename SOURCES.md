@@ -34,7 +34,7 @@
 
 เทียบค่าทุกช่องอีกรอบกับ prefab 483 ไฟล์และ scene 55 ไฟล์ (14,476 object) ตรงกัน 1,168,033 ค่า รวมค่าใน script 658,677 ค่า
 ที่ต่าง 15,351 จุดไล่ดูแยกตามช่องแล้ว ไม่พบว่าอ่านผิด:
-- Unity คำนวณหรืออัปเกรดเองตอนโหลด: `m_LocalPosition` ของ RectTransform, ขนาดของ Canvas หลัก, แถบ Slider, SafeArea, `m_SortingLayer`, `m_Script` ของ UI รุ่นเก่า
+- Unity คำนวณหรืออัปเกรดเองตอนโหลด: `m_LocalPosition` ของ RectTransform, ขนาดของ Canvas หลัก, แถบ Slider, script ที่ปรับ layout เอง, `m_SortingLayer`, `m_Script` ของ UI รุ่นเก่า
 - ไฟล์ต้นทาง (รูป, model, effect) ไม่ได้คัดลอกไปโปรเจกต์ทดลอง
 - `m_Children` ดิบยังมีลูกที่ถูกลบด้วย override แต่โครงสร้างที่แสดงถูกต้อง
 
@@ -49,6 +49,7 @@
 - `AssetDatabase.SaveAssets` เขียนเฉพาะ asset ที่ `IsNativeAsset` เป็นจริง กับ prefab ส่วน shader, compute shader, texture, model, script, UXML และ USS
   ไม่ถูกเขียนและธงไม่หาย และ `IsNativeAsset` ของ prefab เป็นเท็จ ทั้งที่ Unity save ได้
 - import settings ที่ `SetDirty` ค้างไว้ `SaveAssets` ไม่เขียนลง `.meta` และธงไม่หาย
+- ฟอนต์ TextMeshPro แบบ dynamic: แค่มีข้อความที่มีตัวอักษรใหม่แสดง ทั้งตอนเล่นและในฉากที่เปิด Unity ก็ติดธง dirty ให้รูปตัวอักษร (`Texture2D` ในไฟล์ฟอนต์) โดยไม่ติดที่ตัวฟอนต์
 
 ไม่ได้เทียบ: ParticleSystem, ไฟล์ `.asset`, prefab ของ asset สำเร็จรูป, และช่องที่มีเพียงฝั่งเดียว
 เช่นช่องที่เพิ่มใน script แล้วแต่ยังไม่เคย save ลงไฟล์ ซึ่ง MCP ไม่แสดง

@@ -148,10 +148,12 @@ struct ChangeArg {
     object: Option<String>,
     /// Component type or script name. With several of a kind, Image#2 is the second. Default: the GameObject itself.
     component: Option<String>,
-    /// One stored value, such as m_Color.r, speed or rewards[2].amount.
+    /// A stored value or group of values, such as speed, m_Color, m_Color.r or rewards[2].amount.
     field: String,
     /// Number, text, or true/false. For a reference: {"asset": "Assets/x.mat"} (add "part" for one sprite of a sheet),
     /// {"object": "Root/Child", "component": "Button"} in the same file, or null to clear it.
+    /// A whole group at once: {"x": 1, "y": 2}, which may name only some of its values, or [1, 2] with all of them.
+    /// A colour also takes "#RRGGBB", which leaves alpha as it is, or "#RRGGBBAA".
     value: serde_json::Value,
 }
 
@@ -213,6 +215,10 @@ struct PlayArgs {
     action: PlayAction,
     /// For start: scene to begin with, by path or unique name. Default: what Unity's Play button starts.
     scene: Option<String>,
+    /// For start and stop, when the user started the running game themselves. Without this it is left alone.
+    /// false: only when the user clearly said that their game may be stopped. true: they are asked first.
+    /// start then ends their game and starts a new one.
+    ask_user: Option<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -526,10 +532,21 @@ impl Server {
         self.unity(move |root| game::console(root, wanted)).await
     }
 
-    #[tool(description = "Start or stop the game in Unity's Play Mode. Opens Unity minimised if the project is closed. The game talks to the servers and accounts it is set up for, so start it only when the user asked for that or left the work to you; otherwise tell the user and ask first. A game the user started is never stopped.")]
-    async fn play_mode(&self, Parameters(a): Parameters<PlayArgs>) -> Reply {
+    #[tool(description = "Start or stop the game in Unity's Play Mode. Opens Unity minimised if the project is closed. The game talks to the servers and accounts it is set up for, so start it only when the user asked for that or left the work to you; otherwise tell the user and ask first. A game the user started is stopped only when they agree, see ask_user; offer that instead of sending them to Unity.")]
+    async fn play_mode(&self, context: RequestContext<RoleServer>, RequestState(state): RequestState, InputResponses(replies): InputResponses, Parameters(a): Parameters<PlayArgs>) -> Asked {
         let game = self.game.clone();
-        match a.action {
+        let starting = matches!(a.action, PlayAction::Start);
+        let theirs = match a.ask_user {
+            Some(_) if starting || matches!(a.action, PlayAction::Stop) => self.unity(game::users_own).await?,
+            _ => false,
+        };
+        if theirs && a.ask_user == Some(true) {
+            let question = format!("Stop the game you are playing in Unity{}?\nWhat is going on in it now will be lost.", if starting { " and start a new one" } else { "" });
+            if let Some(ask) = self.approved(Asker { context, state, replies }, format!("stop the user's game, start: {starting}"), question).await? {
+                return Ok(ask.into());
+            }
+        }
+        let done = match a.action {
             PlayAction::Start => {
                 let scene = match a.scene {
                     Some(s) => Some(
@@ -542,14 +559,23 @@ impl Server {
                     None => None,
                 };
                 let (root, editor) = (self.root.clone(), self.editor().await?);
-                let job = self.jobs.start("starting the game", move |j| game.start(j, &root, editor, scene))?;
+                let job = self.jobs.start("starting the game", move |j| {
+                    if !theirs {
+                        return game.start(j, &root, editor, scene);
+                    }
+                    j.note("stopping the user's game");
+                    game.stop(&root, true, true)?;
+                    let first = |s: String| format!("The game the user had started was stopped.\n{s}");
+                    game.start(j, &root, editor, scene).map(first).map_err(first)
+                })?;
                 Self::wait(job, 45).await
             }
-            PlayAction::Stop => self.unity(move |root| game.stop(root)).await,
+            PlayAction::Stop => self.unity(move |root| game.stop(root, theirs, false)).await,
             PlayAction::CloseUnity => self.unity(move |root| game.close(root)).await,
             PlayAction::Status => self.unity(game::status).await,
             PlayAction::Resume => self.unity(game::resume).await,
-        }
+        };
+        Ok(said(done?))
     }
 
     #[tool(description = "Look at Unity's Game view, with its UI. Outside Play Mode it shows the open scene.", annotations(read_only_hint = true))]

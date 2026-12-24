@@ -1,6 +1,6 @@
 {
   "name": "com.csunitymcp.testbridge",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "displayName": "CSUnityMCP",
   "description": "Lets csunitymcp run tests, change files safely, play the game and read the console in the Unity editor, and keeps csunitymcp up to date. Editor only.",
   "unity": "6000.0",

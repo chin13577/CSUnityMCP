@@ -41,7 +41,7 @@ namespace CSUnityMCP
             if (TestBridge.Testing)
                 return "Unity is running tests for csunitymcp." + nothing;
             if (EditorApplication.isPlayingOrWillChangePlaymode)
-                return ourGame ? null : "The user is running the game, so it was left alone." + nothing;
+                return ourGame ? null : "The game is running and was left alone." + nothing + GameControl.HowToStop;
             var unsaved = new List<string>(TestBridge.Unsaved());
             var left = SessionState.GetString(LeftKey, "").Split('\n');
             foreach (var path in DirtyAssets())
@@ -97,7 +97,24 @@ namespace CSUnityMCP
         /// so the mark means nothing there and saving does not clear it.
         static bool Savable(UnityEngine.Object o, string path) =>
             // Unity calls prefabs foreign too, but does save them.
-            AssetDatabase.IsNativeAsset(o) || path.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase);
+            AssetDatabase.IsNativeAsset(o) && !DrawnByFont(o, path) || path.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase);
+
+        /// The picture in which a dynamic font draws each letter when it is first
+        /// shown, in the game or in an open scene. It is drawn again when needed.
+        internal static bool DrawnByFont(UnityEngine.Object o, string path)
+        {
+            if (!(o is Texture2D) || AssetDatabase.IsMainAsset(o))
+                return false;
+            var font = AssetDatabase.LoadMainAssetAtPath(path);
+            if (font == null)
+                return false;
+            using (var stored = new SerializedObject(font))
+            {
+                // Both kinds of font asset, of TextMeshPro and of UI Toolkit, have it. 0 is static.
+                var mode = stored.FindProperty("m_AtlasPopulationMode");
+                return mode != null && mode.intValue != 0;
+            }
+        }
 
         internal static Outcome Run(string file, float seconds)
         {
