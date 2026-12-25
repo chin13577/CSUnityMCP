@@ -20,6 +20,30 @@ pub struct Plan {
     pub fps: u32,
     pub seed: Option<i32>,
     pub name: String,
+    /// Make a video instead of a table, with this many pixels on its longer side.
+    pub video: Option<u32>,
+}
+
+/// Encoders of graphics cards, each with its fastest settings, because speed matters
+/// more here than small files and fine detail. Unity tries them in this order at the size of the video, and takes its
+/// own encoder if none works: ffmpeg also lists those of cards that are not there.
+const ENCODERS: [(&str, &str); 3] = [
+    ("NVIDIA NVENC", "-c:v h264_nvenc -preset p1 -rc vbr -cq 26 -b:v 0"),
+    ("AMD AMF", "-c:v h264_amf -quality speed -rc cqp -qp_i 26 -qp_p 26"),
+    ("Intel Quick Sync", "-c:v h264_qsv -preset veryfast -global_quality 26"),
+];
+
+/// Tells players which colours Unity has made, see Video.shader.
+/// Not with -colorspace and such: ffmpeg would convert every picture then, which takes
+/// the processor ten times as long as all the rest.
+const COLOURS: &str = "-vf setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709";
+
+/// Only looked for where programs are, never in the current folder.
+fn ffmpeg() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("CSUNITYMCP_FFMPEG").filter(|p| !p.is_empty()) {
+        return Some(p.into());
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?).filter(|p| p.is_absolute()).map(|p| p.join("ffmpeg.exe")).find(|p| p.is_file())
 }
 
 /// One row for each frame.
@@ -30,16 +54,16 @@ struct Table {
 }
 
 /// Where a recording is kept. Names are part of a path, so they stay simple.
-fn place(root: &Path, name: &str) -> Result<PathBuf, String> {
+fn place(root: &Path, name: &str, video: bool) -> Result<PathBuf, String> {
     if name.is_empty() || name.len() > 60 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         return Err(format!("\"{name}\" cannot name a recording: use 1 to 60 of a-z, A-Z, 0-9, - and _."));
     }
     // Windows keeps names such as CON for devices; with this in front none is one.
-    Ok(data_dir().join("recordings").join(project_key(root)).join(format!("rec-{name}.csv")))
+    Ok(data_dir().join("recordings").join(project_key(root)).join(if video { format!("video-{name}.mp4") } else { format!("rec-{name}.csv") }))
 }
 
 fn load(root: &Path, name: &str) -> Result<Table, String> {
-    let path = place(root, name)?;
+    let path = place(root, name, false)?;
     match std::fs::read_to_string(&path) {
         Ok(text) => parse(&text).ok_or(format!("{} is not a recording.", path.display())),
         Err(_) => {
@@ -210,7 +234,7 @@ fn overview(t: &Table) -> String {
 }
 
 pub fn run(job: &Job, root: &Path, editor: Option<PathBuf>, plan: Plan, against: Option<(String, f64)>) -> Result<String, String> {
-    let kept = place(root, &plan.name)?;
+    let kept = place(root, &plan.name, plan.video.is_some())?;
     // Told now, not after a long recording.
     let old = against.map(|(name, tolerance)| load(root, &name).map(|t| (name, t, tolerance))).transpose()?;
     let ready = match &plan.code {
@@ -226,18 +250,23 @@ pub fn run(job: &Job, root: &Path, editor: Option<PathBuf>, plan: Plan, against:
     let bridge = Bridge::new(root);
     let cancel = bridge.dir.join("record-cancel");
     let _ = std::fs::remove_file(&cancel);
-    let table = bridge.dir.join("recording.csv");
-    let _ = std::fs::remove_file(&table);
+    let made = bridge.dir.join(if plan.video.is_some() { "recording.mp4" } else { "recording.csv" });
+    let _ = std::fs::remove_file(&made);
     // The game may be far slower than the steps its time goes on by.
     let waits = plan.code.as_deref().is_some_and(code::calls_record);
     let seconds = (u64::from(plan.frames / plan.fps) * 6 + if waits { 150 } else { 30 }).min(600);
+    let video = plan.video.map(|longest| json!({
+        "path": made, "program": ffmpeg().unwrap_or_default(), "longest": longest,
+        "names": ENCODERS.map(|e| e.0), "options": ENCODERS.map(|e| format!("{COLOURS} {}", e.1)),
+    }));
     let spec = json!({
+        "video": video.unwrap_or_else(|| json!({})),
         "objects": plan.objects, "values": plan.values, "click": plan.click.clone().unwrap_or_default(),
         "file": ready.as_ref().map(|r| r.dll.to_string_lossy().into_owned()).unwrap_or_default(),
         "cancel": cancel, "frames": plan.frames, "fps": plan.fps, "seed": plan.seed.unwrap_or(0), "seeded": plan.seed.is_some(), "waits": waits, "seconds": seconds,
     });
     let from = game::last_log(root);
-    job.note("recording the game");
+    job.note(if plan.video.is_some() { "making a video of the game" } else { "recording the game" });
     let told = std::cell::Cell::new(false);
     let tell = || {
         if job.cancelled() && !told.replace(true) {
@@ -245,14 +274,24 @@ pub fn run(job: &Job, root: &Path, editor: Option<PathBuf>, plan: Plan, against:
         }
         false
     };
-    let answer = game::ask_until(root, json!({"op": "record", "text": spec.to_string()}), Duration::from_secs(seconds + 60), &tell);
+    let answer = game::ask_until(root, json!({"op": "record", "video": plan.video.is_some(), "text": spec.to_string()}), Duration::from_secs(seconds + 60), &tell);
     let _ = std::fs::remove_file(&cancel);
+    if answer.is_err() {
+        let _ = std::fs::remove_file(&made);
+    }
     let a: Answer = answer.map_err(|e| format!("{}\n{}", e.replace("the same call with ask_user uses it", "ui_action with ask_user=true uses it, and this call works after that"), game::messages(root, from)))?;
-    let text = std::fs::read_to_string(&table).map_err(|e| format!("cannot read the recording: {e}"))?;
-    let new = parse(&text).ok_or("Unity wrote a recording that cannot be read.")?;
-    std::fs::create_dir_all(kept.parent().unwrap()).and_then(|_| std::fs::write(&kept, &text)).map_err(|e| format!("cannot keep the recording: {e}"))?;
-
-    let mut out = format!("Recorded {} frames, {} per second of game time, as {}: {}\n", new.rows.len(), plan.fps, plan.name, kept.display());
+    std::fs::create_dir_all(kept.parent().unwrap()).map_err(|e| format!("cannot keep the recording: {e}"))?;
+    let (new, mut out) = if plan.video.is_some() {
+        let size = std::fs::metadata(&made).map_err(|e| format!("Unity made no video: {e}"))?.len();
+        std::fs::rename(&made, &kept).map_err(|e| format!("The video is there, but cannot take the place of {}, which may be open in another program: {e}. Until the next recording it is at {}.", kept.display(), made.display()))?;
+        (None, format!("Video of {:.2} s of game time, {} frames, {} per second, {:.2} MB: {}\n", f64::from(a.width) / f64::from(plan.fps), a.width, plan.fps, size as f64 / 1e6, kept.display()))
+    } else {
+        let text = std::fs::read_to_string(&made).map_err(|e| format!("cannot read the recording: {e}"))?;
+        let new = parse(&text).ok_or("Unity wrote a recording that cannot be read.")?;
+        std::fs::write(&kept, &text).map_err(|e| format!("cannot keep the recording: {e}"))?;
+        let out = format!("Recorded {} frames, {} per second of game time, as {}: {}\n", new.rows.len(), plan.fps, plan.name, kept.display());
+        (Some(new), out)
+    };
     for n in &a.notes {
         let _ = writeln!(out, "{n}");
     }
@@ -263,9 +302,10 @@ pub fn run(job: &Job, root: &Path, editor: Option<PathBuf>, plan: Plan, against:
             out.push_str(&code::outcome(&a, if told.get() { "because the job was cancelled" } else { "when the recording was over" }));
         }
     }
-    let _ = match &old {
-        Some((name, t, tolerance)) => write!(out, "{}", compare(name, t, &plan.name, &new, *tolerance)),
-        None => write!(out, "What changed, by frame:\n{}", overview(&new)),
+    let _ = match (&new, &old) {
+        (Some(new), Some((name, t, tolerance))) => write!(out, "{}", compare(name, t, &plan.name, new, *tolerance)),
+        (Some(new), None) => write!(out, "What changed, by frame:\n{}", overview(new)),
+        (None, _) => Ok(()),
     };
     out.push_str(&game::messages(root, from));
     Ok(out)
@@ -322,7 +362,7 @@ mod tests {
 
     #[test]
     fn names_stay_inside_the_folder() {
-        assert!(place(Path::new("C:/g"), "before-1").is_ok());
-        assert!(["", "../x", "a/b", "a.b", "C:x", "ก"].iter().all(|n| place(Path::new("C:/g"), n).is_err()));
+        assert!(place(Path::new("C:/g"), "before-1", false).unwrap().ends_with("rec-before-1.csv") && place(Path::new("C:/g"), "before-1", true).unwrap().ends_with("video-before-1.mp4"));
+        assert!(["", "../x", "a/b", "a.b", "C:x", "ก"].iter().all(|n| place(Path::new("C:/g"), n, true).is_err()));
     }
 }

@@ -28,6 +28,7 @@ namespace CSUnityMCP
             public bool canRunCode = true;
             public bool canPickClasses = true;
             public bool canRecord = true;
+            public bool canFilm = true;
         }
 
         [Serializable] class Swap

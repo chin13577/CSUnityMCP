@@ -10,7 +10,7 @@ You need Windows, Unity 6 (tested with 6000.5), [git](https://git-scm.com/downlo
 
 1. Add this line to `dependencies` in `Packages/manifest.json`, then switch to Unity and let it load the package:
    ```json
-   "com.csunitymcp.testbridge": "https://github.com/chin13577/CSUnityMCP.git?path=/unity/com.csunitymcp.testbridge#v0.7.0",
+   "com.csunitymcp.testbridge": "https://github.com/chin13577/CSUnityMCP.git?path=/unity/com.csunitymcp.testbridge#v0.8.0",
    ```
 2. In Unity, open `Window > CSUnityMCP` and click **Install server**.
 3. Click **Copy MCP settings for this project** and paste the result into `.mcp.json` in the project folder.
@@ -54,6 +54,7 @@ Remove `csunitymcp` from `.mcp.json`, remove the `com.csunitymcp.testbridge` lin
 | `ui_action` | Lists what can be pressed and why other things cannot, clicks buttons, types into fields and scrolls lists. Measures the real size of UI objects, and tells why one cannot be seen and which stored value causes it |
 | `game_wait` | Waits until a button can be pressed, something is shown or gone, a text appears, or a scene is loaded. If that takes too long, it tells what stands in the way |
 | `game_record` | Records where objects of the running game are, their animation state and chosen values in every frame, and compares two such runs: which frame differs first, and in what |
+| `game_video` | Makes a video (MP4) of the running game, without sound. Uses the graphics card if that works on this computer |
 | `console_log` | Reads Console errors and messages with file and line, even after Unity was closed |
 | `run_csharp` | Runs C# code in the Unity Editor, for work the other tools cannot do. Can wait for code that takes many frames, and take the code from a file |
 | `job_status`, `job_cancel` | Shows or cancels a compile, a test run, starting the game, waiting for something in it, a recording, or C# code that has not started yet or that waits |
@@ -127,6 +128,16 @@ Times are the median of 5 calls, without the time the AI needs to think. None of
 - What depends on real time, on a server or on another source of random numbers can still differ between two runs without any change.
 - Of each object it records the position, whether it is active, and the state of the first `Animator` on it or inside it. Anything else is named in `values`, such as `Health.current`.
 - Recordings are CSV files in `%LOCALAPPDATA%\csunitymcp\recordings`. They stay until you delete them.
+
+### Making a video
+`game_video` films what the game draws, with the UI but without any other window, also while Unity is minimised.
+- The graphics card encodes the video if [ffmpeg](https://ffmpeg.org) is installed and a short trial works. Otherwise the encoder that comes with Unity does it, and nothing has to be installed. The result tells which one it was, and why.
+  This was tested with an NVIDIA card. Those of AMD and Intel are tried in the same way, but nobody has tested them yet.
+- Every frame is in the video, and it runs in the time of the game. So it is smooth even if the computer is slow, and it does not show stutter.
+- The default is made for speed: 960 pixels on the longer side, 30 frames per second. `longer_side` goes up to 1920 and `fps` up to 60.
+- What is filmed is set off as in `game_record`: with a click, or with code that can call `Record()` where the video is to begin.
+- Videos are in `%LOCALAPPDATA%\csunitymcp\recordings` as well.
+- ffmpeg is looked for in the `PATH`. For another place, set the environment variable `CSUNITYMCP_FFMPEG` to the path of `ffmpeg.exe`.
 
 ## Running C# code
 - The code can do anything a program on your computer can do, also outside the project. **It is not sandboxed.**

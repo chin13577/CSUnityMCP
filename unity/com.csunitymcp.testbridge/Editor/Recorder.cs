@@ -61,6 +61,7 @@ namespace CSUnityMCP
             public bool waits;
             /// In real time, at most.
             public float seconds;
+            public Video.Spec video;
         }
 
         class Column
@@ -85,7 +86,7 @@ namespace CSUnityMCP
         static Func<string, string> click;
         static int frame, settling;
         static double pausedSince;
-        static bool ended, begun, called;
+        static bool ended, begun, called, filming;
         static string problem;
         static CodeRunner.Outcome outcome;
         static readonly List<string> Notes = new List<string>();
@@ -112,6 +113,9 @@ namespace CSUnityMCP
                 return "The frames of this game cannot be followed: its player loop has no PostLateUpdate.";
             // Its first frames still have a length of their own.
             GameClock.Fix(spec.fps);
+            filming = !string.IsNullOrEmpty(spec.video?.path);
+            if (filming)
+                Video.Start(spec.video, spec.fps);
             return null;
         }
 
@@ -142,12 +146,19 @@ namespace CSUnityMCP
                 return;
             try
             {
+                if (filming && !Video.Prepared(out problem))
+                {
+                    ended = problem != null;
+                    return;
+                }
                 if (spec.waits && !called && !Ready())
                     return;
                 Find();
                 Set(null, "time", Text((float)frame / spec.fps));
                 foreach (var track in Tracks)
                     Write(track);
+                if (filming)
+                    Video.Take();
                 if (frame == 0 && !spec.waits)
                     SetOff();
                 else if (CodeRunner.Running)
@@ -212,6 +223,8 @@ namespace CSUnityMCP
                 why = "Unity reloaded its scripts before the recording was finished.";
                 return true;
             }
+            if (filming)
+                Video.Tick();
             if (!ended)
             {
                 var now = EditorApplication.timeSinceStartup;
@@ -238,9 +251,13 @@ namespace CSUnityMCP
                 if (outcome == null)
                     return false;
             }
+            if (filming && problem != null)
+                Video.Drop();
+            else if (filming && !Video.Finish(out problem, Notes))
+                return false;
             why = problem;
             code = outcome;
-            if (problem == null)
+            if (problem == null && spec.objects.Length > 0)
                 Save();
             spec = null;
             return true;
@@ -253,6 +270,8 @@ namespace CSUnityMCP
         /// Looks in every frame, because what is of interest often appears only later.
         static void Find()
         {
+            if (spec.objects.Length == 0)
+                return;
             Dictionary<Transform, int> fresh = null;
             foreach (var t in UnityEngine.Object.FindObjectsByType<Transform>(FindObjectsInactive.Include, FindObjectsSortMode.None))
             {

@@ -100,6 +100,8 @@ pub struct Heartbeat {
     pub can_pick_classes: bool,
     #[serde(default)]
     pub can_record: bool,
+    #[serde(default)]
+    pub can_film: bool,
 }
 
 #[derive(Debug, Serialize)]

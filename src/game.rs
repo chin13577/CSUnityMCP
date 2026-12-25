@@ -113,7 +113,8 @@ fn request(root: &Path, mut body: Value, finish: Duration, stop: &dyn Fn() -> bo
     let code = body["op"].as_str().is_some_and(|o| o.starts_with("code"));
     // An older add-on would take pictures by real time without a word.
     let steps = body["op"] == "record" || body["fps"].as_u64().is_some_and(|f| f > 0);
-    if !beat.can_play || code && !beat.can_run_code || steps && !beat.can_record {
+    let video = body["video"] == true;
+    if !beat.can_play || code && !beat.can_run_code || steps && !beat.can_record || video && !beat.can_film {
         return Err("The csunitymcp package in this Unity project is too old for this. Update it in Window > CSUnityMCP.".to_string().into());
     }
     body["scene"] = body.get("scene").cloned().unwrap_or(json!(""));

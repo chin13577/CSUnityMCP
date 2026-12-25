@@ -349,16 +349,10 @@ namespace CSUnityMCP
                     problem = "Unity reloaded its scripts before the pictures were finished.";
                 return true;
             }
-            // Unity leaves out frames of a window that nobody looks at.
-            var view = PlayModeWindow.GetViewType() == PlayModeWindow.PlayModeViewTypes.SimulatorView ? Simulator() : View();
-            if (view != null)
-                view.Repaint();
-            if (Shots.Count == 0 && !brought && EditorApplication.timeSinceStartup - since > 3)
-            {
-                // The Game view is probably closed or behind another tab.
-                brought = true;
-                ShowGame();
-            }
+            // The Game view is probably closed or behind another tab.
+            var bring = Shots.Count == 0 && !brought && EditorApplication.timeSinceStartup - since > 3;
+            brought |= bring;
+            Draw(bring);
             if (EditorApplication.isPlaying && EditorApplication.timeSinceStartup - since < seconds + 10)
                 return false;
             filming = false;
@@ -366,6 +360,16 @@ namespace CSUnityMCP
             GameClock.Release();
             problem = "The pictures were not finished. The scene may have changed meanwhile, or the game was stopped or paused.";
             return true;
+        }
+
+        /// Unity leaves out frames of a window that nobody looks at.
+        internal static void Draw(bool bring)
+        {
+            var view = PlayModeWindow.GetViewType() == PlayModeWindow.PlayModeViewTypes.SimulatorView ? Simulator() : View();
+            if (view != null)
+                view.Repaint();
+            if (bring)
+                ShowGame();
         }
 
         static Texture2D Read(RenderTexture from)

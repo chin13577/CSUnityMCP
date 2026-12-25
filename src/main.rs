@@ -28,6 +28,7 @@ use rmcp::service::{ElicitationMode, RequestContext};
 use rmcp::{RoleServer, ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -346,6 +347,31 @@ struct UiArgs {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+struct VideoArgs {
+    /// Length in seconds of game time, at most 60. Default 5. With code, it ends earlier when what the code awaits has ended.
+    seconds: Option<f32>,
+    /// Sets off what is to be seen, right after the first picture: a click, named as in ui_action.
+    click: Option<String>,
+    /// The same with C# code, as in run_csharp. If it calls Record(), the video begins there, so that loading a scene
+    /// and getting it ready is not in it.
+    code: Option<String>,
+    /// Instead of code: a file that holds it, as in run_csharp.
+    file: Option<String>,
+    /// With code or file: one short sentence for the user, in their language, about what it does.
+    purpose: Option<String>,
+    /// Needed with code or file, with the meaning it has in run_csharp.
+    ask_user: Option<bool>,
+    /// Frames per second, 10 to 60, default 30.
+    fps: Option<u32>,
+    /// Pixels on the longer side, 320 to 1920, default 960, which is quick. More only for fine details. Never more than the game draws.
+    longer_side: Option<u32>,
+    /// Starts UnityEngine.Random with this number at the first picture, so that two videos draw the same lots.
+    seed: Option<i32>,
+    /// Name to keep the video under, such as before. Replaces one of that name. Default latest.
+    name: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
 struct RecordArgs {
     /// What to record: names as in the hierarchy, or ends of paths such as Arena/Hero, at most 20. Ones that appear later
     /// are recorded from then on, copies as Hero, Hero#2 and so on. Each gets its position, whether it is active, and the
@@ -537,6 +563,24 @@ impl Server {
     async fn may_run(&self, asker: Asker, code: &str, from: &str, purpose: &str, near: &str) -> Result<Option<InputRequiredResult>, String> {
         let question = format!("Run C# code in Unity, project {}? {}{near}\nThe code{from}, {} lines: {}", self.root.display(), flat(purpose, 160), code.trim().lines().count(), flat(code, 400));
         self.approved(asker, format!("run {code}"), question).await
+    }
+
+    /// The code that is to set off what is recorded, if any, once the user has agreed to it.
+    async fn set_off(&self, asker: Asker, click: bool, code: Option<String>, file: Option<String>, purpose: Option<String>, ask_user: Option<bool>) -> Result<ControlFlow<InputRequiredResult, Option<String>>, String> {
+        if code.is_none() && file.is_none() {
+            return Ok(ControlFlow::Continue(None));
+        }
+        if click {
+            return Err("Give click or code, not both. Code can click by itself.".into());
+        }
+        let (code, from) = self.code(code, file.as_ref())?;
+        let (Some(ask), Some(purpose)) = (ask_user, purpose) else {
+            return Err("With code, purpose and ask_user are needed, as in run_csharp.".into());
+        };
+        if ask && let Some(ask) = self.may_run(asker, &code, &from, &purpose, "").await? {
+            return Ok(ControlFlow::Break(ask));
+        }
+        Ok(ControlFlow::Continue(Some(code)))
     }
 
     /// Unity does one thing at a time: while C# code goes on there, it takes no
@@ -857,22 +901,12 @@ impl Server {
             return Err(format!("{v} names no member. Write Component.member, such as Health.current."));
         }
         self.free()?;
-        let code = if a.code.is_some() || a.file.is_some() {
-            if a.click.is_some() {
-                return Err("Give click or code, not both. Code can click by itself.".into());
-            }
-            let (code, from) = self.code(a.code, a.file.as_ref())?;
-            let (Some(ask), Some(purpose)) = (a.ask_user, a.purpose) else {
-                return Err("With code, purpose and ask_user are needed, as in run_csharp.".into());
-            };
-            if ask && let Some(ask) = self.may_run(Asker { context, state, replies }, &code, &from, &purpose, "").await? {
-                return Ok(ask.into());
-            }
-            Some(code)
-        } else {
-            None
+        let code = match self.set_off(Asker { context, state, replies }, a.click.is_some(), a.code, a.file, a.purpose, a.ask_user).await? {
+            ControlFlow::Continue(code) => code,
+            ControlFlow::Break(ask) => return Ok(ask.into()),
         };
         let plan = record::Plan {
+            video: None,
             objects,
             values,
             click: a.click,
@@ -885,6 +919,31 @@ impl Server {
         let (root, editor) = (self.root.clone(), self.editor().await?);
         let against = a.compare_to.map(|c| (c, tolerance));
         let job = self.jobs.start(RECORDING, move |j| record::run(j, &root, editor, plan, against))?;
+        Ok(said(Self::wait(job, 45).await?))
+    }
+
+    #[tool(description = "Make a video (MP4, without sound) of what the running game draws, for the user to watch; you cannot watch it, so use game_screenshot to see for yourself. Every frame of the game is in it, and it runs in game time, so it is smooth however slow the computer is and does not show stutter. The graphics card encodes it if ffmpeg is installed and that was found to work, otherwise Unity does; the result tells which. Nothing but the game is in the picture. Videos are kept outside the project. With click or code, the rules of ui_action and run_csharp apply.")]
+    async fn game_video(&self, context: RequestContext<RoleServer>, RequestState(state): RequestState, InputResponses(replies): InputResponses, Parameters(a): Parameters<VideoArgs>) -> Asked {
+        self.free()?;
+        let code = match self.set_off(Asker { context, state, replies }, a.click.is_some(), a.code, a.file, a.purpose, a.ask_user).await? {
+            ControlFlow::Continue(code) => code,
+            ControlFlow::Break(ask) => return Ok(ask.into()),
+        };
+        let fps = a.fps.unwrap_or(30).clamp(10, 60);
+        let plan = record::Plan {
+            objects: vec![],
+            values: vec![],
+            click: a.click,
+            code,
+            // Besides the first.
+            frames: ((a.seconds.unwrap_or(5.0).clamp(0.1, 60.0) * fps as f32).round() as u32).max(2) - 1,
+            fps,
+            seed: a.seed,
+            name: a.name.unwrap_or("latest".into()),
+            video: Some(a.longer_side.unwrap_or(960).clamp(320, 1920)),
+        };
+        let (root, editor) = (self.root.clone(), self.editor().await?);
+        let job = self.jobs.start(RECORDING, move |j| record::run(j, &root, editor, plan, None))?;
         Ok(said(Self::wait(job, 45).await?))
     }
 
@@ -935,7 +994,7 @@ impl Server {
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
         let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(format!(
-            "Reads and tests the Unity project at {}, and changes stored values. Afterwards tell the user what was changed. When a change is refused, tell the user; never edit the asset file directly instead. It can also play the game: play_mode, then ui_action, game_wait, game_screenshot, game_record and console_log to check your work, and play_mode stop when done. run_csharp does in the editor what the other tools cannot.",
+            "Reads and tests the Unity project at {}, and changes stored values. Afterwards tell the user what was changed. When a change is refused, tell the user; never edit the asset file directly instead. It can also play the game: play_mode, then ui_action, game_wait, game_screenshot, game_record, game_video and console_log to check your work, and play_mode stop when done. run_csharp does in the editor what the other tools cannot.",
             self.root.display()
         ));
         info.server_info = Implementation::new("csunitymcp", env!("CARGO_PKG_VERSION"));
