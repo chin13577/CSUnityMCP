@@ -5,6 +5,7 @@
 
 โจทย์ของ 0.6.0 (ค่าต้นทางของ override, การรอในเกม และเหตุที่มองไม่เห็น UI) มาจากรายการสิ่งที่ยังขาด ซึ่งผู้ใช้คนหนึ่งเขียนให้
 ใช้เฉพาะโจทย์ ชื่อ tool, parameter, ข้อความ และวิธีทำคิดเอง
+โจทย์ของ 0.7.0 (รอโค้ด async, scene ที่ติดธงหลัง compile, ไฟล์ที่เทสลบ, โค้ดจากไฟล์ และการเทียบทีละเฟรม) มาจากผู้ใช้คนเดิม วิธีทำคิดเอง
 
 ## เอกสารทางการ
 | เรื่อง | แหล่ง |
@@ -89,6 +90,19 @@
 - ข้อความที่กรอบสูง 0 ไม่ถูกวาดเมื่อตั้งให้ตัดส่วนเกิน แต่ยังถูกวาดเมื่อตั้งให้ล้นได้
 - raycast ของ uGUI ยังโดนจุดกึ่งกลางของชิ้นที่กว้างหรือสูง 0 หรือ scale 0 และโดนของที่ `CanvasGroup` จางจนมองไม่เห็น
 
+การรันเทสและโหลดสคริปต์ใหม่ (0.7.0) อ่านโค้ดของ Unity ใน `Library/PackageCache` และทดลองจริง:
+- `com.unity.test-framework` 1.7.0 (`Filter.cs`, `RuntimeTestRunnerFilter.cs`, `CommandLineOption.cs`, `SettingsBuilder.cs`): `testNames` เทียบชื่อเต็ม `groupNames` เทียบด้วย regex และต้องผ่านทั้งสองอย่าง
+  ใน batch mode `-testFilter` ถูกตัดด้วย `;` แล้วใช้เป็น regex ชื่อที่มีวงเล็บจึงต้อง escape
+- `com.unity.test-framework.performance` 3.5.0 (`TestRunBuilder.cs`): ลบ `PerformanceTestRunInfo.json` กับ `PerformanceTestRunSettings.json` และ `.meta` หลังรันทุกครั้ง แม้โปรเจกต์มีไฟล์นี้อยู่ก่อน
+- `OnValidate` ที่เรียก `EditorUtility.SetDirty` ทำให้ scene ติดธงหลังโหลดสคริปต์ใหม่ ถ้าแค่เปลี่ยนค่าของ transform จะไม่ติดธง
+
+Unity ที่อยู่ข้างหลัง (0.7.0) ทดลองจริงนอก Play Mode: `Awaitable.NextFrameAsync` และ `EditorApplication.delayCall` ไม่ทำงาน แม้ของ toolbar ของ Unity เอง แต่ `EditorApplication.update` ยังทำงาน
+หลังเกมหยุด Unity เลิกเรียก `Application.logMessageReceivedThreaded` ทั้งที่ handler ยังอยู่ จนกว่าจะมีการเพิ่ม handler อีกครั้ง
+
+การรันทีละเฟรม (0.7.0) ทดลองจริง:
+- `Time.captureFramerate` มีผลตั้งแต่เฟรมถัดไป จึงข้ามเฟรมแรก ๆ และต้องคืนค่าเดิมหลังโหลดสคริปต์ใหม่ด้วย
+- เล่นฉากเดียวกันสองรอบ (animation, `UniTask.Delay`, ของที่สร้างใหม่ และ `UnityEngine.Random` ที่ตั้ง seed) ได้ค่าเท่ากันทุกเฟรมหลังเริ่ม แต่ตัวที่เดินอยู่ก่อนเริ่มบันทึกต่างกันทุกรอบ เว้นแต่โหลด scene ใหม่ระหว่างที่เวลาเดินคงที่แล้ว
+
 ไม่ได้เทียบ: ParticleSystem, ไฟล์ `.asset`, prefab ของ asset สำเร็จรูป, และช่องที่มีเพียงฝั่งเดียว
 เช่นช่องที่เพิ่มใน script แล้วแต่ยังไม่เคย save ลงไฟล์ ซึ่ง MCP ไม่แสดง
 - root ของ Canvas และช่องที่ถูกคุมด้วย script อาจมีค่าใน Unity ไม่ตรงกับในไฟล์ แม้ไม่มีใครแก้
@@ -96,4 +110,4 @@
 - เลข object ที่คำนวณได้อาจชนกับ object อื่นในไฟล์เดียวกัน และ Unity เก็บไว้ทั้งคู่
 
 ## ชื่อ script จาก package
-มาจาก package ที่มากับ Unity Editor และจาก `m_EditorClassIdentifier` ในไฟล์ asset ไม่ได้อ่าน `Library/PackageCache`
+มาจาก package ที่มากับ Unity Editor และจาก `m_EditorClassIdentifier` ในไฟล์ asset ไม่ได้อ่าน `Library/PackageCache` เพื่อการนี้

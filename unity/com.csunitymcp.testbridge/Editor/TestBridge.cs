@@ -26,6 +26,8 @@ namespace CSUnityMCP
             public bool canChangeFiles = true;
             public bool canPlay = true;
             public bool canRunCode = true;
+            public bool canPickClasses = true;
+            public bool canRecord = true;
         }
 
         [Serializable] class Swap
@@ -44,6 +46,8 @@ namespace CSUnityMCP
             public string id;
             public bool playMode;
             public string[] tests;
+            /// Regular expressions for full names, of single tests and of classes.
+            public string[] groups;
             public string[] assemblies;
         }
 
@@ -95,6 +99,7 @@ namespace CSUnityMCP
         }
 
         internal static bool Testing => Stage != "";
+        internal static bool Refreshing => Stage == "refresh";
 
         static string Stage
         {
@@ -307,7 +312,7 @@ namespace CSUnityMCP
                 AssetDatabase.Refresh();
                 return;
             }
-            if (Stage == "refresh" && !Busy)
+            if (Stage == "refresh" && !Busy && !ScriptReload.Settling)
             {
                 if (Cancelled())
                 {
@@ -316,9 +321,10 @@ namespace CSUnityMCP
                 }
                 if (EditorUtility.scriptCompilationFailed)
                 {
-                    Finish("refused", "No tests were run: the project does not compile. Use compile_check to see the errors.", null);
+                    Finish("refused", "No tests were run: the project does not compile." + ScriptReload.Errors(), null);
                     return;
                 }
+                ScriptReload.PutBackLate();
                 if (Refuse())
                     return;
                 Stage = "run";
@@ -326,6 +332,8 @@ namespace CSUnityMCP
                 var filter = new Filter { testMode = request.playMode ? TestMode.PlayMode : TestMode.EditMode };
                 if (request.tests != null && request.tests.Length > 0)
                     filter.testNames = request.tests;
+                if (request.groups != null && request.groups.Length > 0)
+                    filter.groupNames = request.groups;
                 if (request.assemblies != null && request.assemblies.Length > 0)
                     filter.assemblyNames = request.assemblies;
                 var run = ScriptableObject.CreateInstance<TestRunnerApi>().Execute(new ExecutionSettings(filter));
@@ -455,7 +463,7 @@ namespace CSUnityMCP
                         // made until it has. Work() replies once that is over.
                         Write("results.json", new Reply
                         {
-                            id = Current.id, status = "done", message = "", finished = lines.Count, tests = lines,
+                            id = Current.id, status = "done", message = ScriptReload.TakeNote() ?? "", finished = lines.Count, tests = lines,
                         });
                         Stage = "settle";
                         idleSince = -1;

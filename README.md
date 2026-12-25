@@ -10,7 +10,7 @@ You need Windows, Unity 6 (tested with 6000.5), [git](https://git-scm.com/downlo
 
 1. Add this line to `dependencies` in `Packages/manifest.json`, then switch to Unity and let it load the package:
    ```json
-   "com.csunitymcp.testbridge": "https://github.com/chin13577/CSUnityMCP.git?path=/unity/com.csunitymcp.testbridge#v0.6.0",
+   "com.csunitymcp.testbridge": "https://github.com/chin13577/CSUnityMCP.git?path=/unity/com.csunitymcp.testbridge#v0.7.0",
    ```
 2. In Unity, open `Window > CSUnityMCP` and click **Install server**.
 3. Click **Copy MCP settings for this project** and paste the result into `.mcp.json` in the project folder.
@@ -45,17 +45,18 @@ Remove `csunitymcp` from `.mcp.json`, remove the `com.csunitymcp.testbridge` lin
 | `broken_links` | Finds broken references |
 | `odd_values` | Compares similar objects in a prefab or scene and lists values in which a few differ from most |
 | `compile_check` | Checks that the code compiles, using dotnet |
-| `run_tests` | Runs EditMode and PlayMode tests, and reports files that were added, deleted or written meanwhile (it does not restore them) |
+| `run_tests` | Runs EditMode and PlayMode tests: all, some, or those of a class (`classes`). Reports how many passed, the details of those that failed, and files that were added, deleted or written meanwhile. It does not restore those, except for the `PerformanceTestRun...` files that Unity's performance test package deletes after every run |
 | `change_preview` | Prepares a change to values in a prefab, scene, material or `.asset` and shows the lines that would change. Can also remove an override, so that the nested prefab's own value holds again (`drop_override`). Writes nothing |
 | `change_apply` | Writes a prepared change |
 | `change_undo` | Restores files changed by `change_apply` or `run_csharp` |
 | `play_mode` | Starts or stops the game. Opens Unity minimised if the project is closed |
-| `game_screenshot` | Takes a picture of the Game view, including the UI. Also in several screen sizes at once (`sizes`), or as a series that shows an animation (`frames`), on one sheet |
+| `game_screenshot` | Takes a picture of the Game view, including the UI. Also in several screen sizes at once (`sizes`), or as a series that shows an animation (`frames`), on one sheet. The series can follow the time of the game instead of real time (`fps`) |
 | `ui_action` | Lists what can be pressed and why other things cannot, clicks buttons, types into fields and scrolls lists. Measures the real size of UI objects, and tells why one cannot be seen and which stored value causes it |
 | `game_wait` | Waits until a button can be pressed, something is shown or gone, a text appears, or a scene is loaded. If that takes too long, it tells what stands in the way |
+| `game_record` | Records where objects of the running game are, their animation state and chosen values in every frame, and compares two such runs: which frame differs first, and in what |
 | `console_log` | Reads Console errors and messages with file and line, even after Unity was closed |
-| `run_csharp` | Runs C# code in the Unity Editor, for work the other tools cannot do |
-| `job_status`, `job_cancel` | Shows or cancels a compile, a test run, starting the game, waiting for something in it, or C# code that has not started yet |
+| `run_csharp` | Runs C# code in the Unity Editor, for work the other tools cannot do. Can wait for code that takes many frames, and take the code from a file |
+| `job_status`, `job_cancel` | Shows or cancels a compile, a test run, starting the game, waiting for something in it, a recording, or C# code that has not started yet or that waits |
 
 ## Performance
 Measured on 2026-12-24 with a real Unity 6 game: 2,007 prefabs (576 MB), 139 scenes and 12,339 `.meta` files. PC: AMD Ryzen 7 8700F 8-Core Processor, 32 GB RAM.
@@ -84,7 +85,7 @@ Claude Sonnet 5.6. Every task was solved correctly both ways. The two searches a
 ### The server itself
 | | |
 |---|---|
-| Size | one 8.4 MB `.exe`, nothing else to install for reading and editing |
+| Size | one 8.7 MB `.exe`, nothing else to install for reading and editing |
 | Start | 0.04 s |
 | First question, which indexes the project | 1.3 s, or 8 s when Windows has not read the files recently |
 | Values of a component | 0.04 s |
@@ -111,13 +112,21 @@ Times are the median of 5 calls, without the time the AI needs to think. None of
 
 ## Playing the game
 - The game connects to the server and uses the account that the project is set up with. Use a test account.
-- It does not start while there is unsaved work. It uses or stops a game that you started only if you clearly said so or agree when asked (`ask_user`). Permission to use it holds until that game ends. Stopping loses what is going on in it.
+- It does not start while there is unsaved work. If a scene had no unsaved work and only loading changed scripts marked it as changed, it is loaded again from its file, and the result says so. This covers only script changes that this tool loads itself. It uses or stops a game that you started only if you clearly said so or agree when asked (`ask_user`). Permission to use it holds until that game ends. Stopping loses what is going on in it.
 - The game keeps running while Unity is in the background or minimised, and your mouse is not used.
 - A Unity editor that the server opened closes when the session ends, unless you have started using its window or it has unsaved work.
 - Only things that receive uGUI events can be pressed. Dragging, holding, the keyboard and UI Toolkit are not supported yet.
 - Why a UI object cannot be seen: the first cause found is named, such as switched off, faded out, without size, cut off, outside the screen, not drawn by the camera, an empty text, or covered by a solid picture.
   The value behind it is shown with the file that holds it, and with a note if the running game has changed it. It does not notice when 3D objects or pictures with transparent parts cover something, or where a canvas ends up that is drawn into a texture or by several cameras.
 - `game_wait` only looks, so it also works in a game that you started yourself.
+
+### Comparing two runs
+`game_record` is for checking that a change to a fight or an animation left everything else as it was: record once before the change and once after it, with `compare_to`.
+- While it records, game time goes on by the same step in every frame, however slow the computer is. `seed` makes `UnityEngine.Random` draw the same numbers.
+- Both runs have to begin in the same state. If something already moves before the recording, it is somewhere else in every run. Let the code load the scene anew, wait until it is ready and call `Record()`: frames are counted from there, however long loading took.
+- What depends on real time, on a server or on another source of random numbers can still differ between two runs without any change.
+- Of each object it records the position, whether it is active, and the state of the first `Animator` on it or inside it. Anything else is named in `values`, such as `Health.current`.
+- Recordings are CSV files in `%LOCALAPPDATA%\csunitymcp\recordings`. They stay until you delete them.
 
 ## Running C# code
 - The code can do anything a program on your computer can do, also outside the project. **It is not sandboxed.**
@@ -129,8 +138,12 @@ Times are the median of 5 calls, without the time the AI needs to think. None of
 - An `.asset` that Unity marks as changed, but that still equals its file, does not count as unsaved work. This works for assets that `run_csharp` saved itself, and for classes without code that runs on loading, such as `OnEnable`. In all other cases the mark counts.
 - When unsaved work holds the code back, the result names every file and which objects and components in it Unity marks as changed.
 - If the server and the Unity package are of different versions, the result says so and tells what to do.
-- It stops at a time limit (normally 30 seconds), except for code that is stuck inside Unity itself, such as a confirmation dialog.
-- Scene changes that the code did not save are put back to what is in the file, and every run reports which files changed.
+- Code that takes many frames can be waited for: use `await`, or return a `Task`, `UniTask`, `Awaitable` or `IEnumerator`. The result then has the value or the exception, and the Console messages until the end. It may load scenes meanwhile.
+  Other calls that need Unity are refused until it has ended. Outside Play Mode, Unity's `Awaitable` and `EditorApplication.delayCall` stand still while Unity is in the background; `Task.Delay` and `UniTask.Delay` do not.
+- It stops at a time limit (normally 30 seconds) or with `job_cancel`, except for code that is stuck inside Unity itself, such as a confirmation dialog.
+  Code that awaits something is only really stopped if it passes on `Stop`, a `CancellationToken` that is there for this. Otherwise it may go on, and the result says so.
+- With `file` the code is read from a file. If you are asked, your answer holds for the content at that moment.
+- Scene changes that the code did not save are put back to what is in the file, and every run reports which files changed. After code that ran over several frames outside Play Mode nothing is put back, because you could work in Unity meanwhile; the result names what is unsaved.
 - Only `public` classes can be used.
 
 ## The Unity package

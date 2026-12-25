@@ -263,7 +263,9 @@ namespace CSUnityMCP
         static bool brought;
 
         /// `act` runs right before the first picture and returns what went wrong, or null.
-        internal static string StartFilm(int count, float seconds, Func<string> act)
+        /// With `fps`, time is that of the game, which then goes on by the same step in
+        /// every frame; without it, real time.
+        internal static string StartFilm(int count, float seconds, int fps, Func<string> act)
         {
             Clear();
             MonoBehaviour host = null;
@@ -280,7 +282,9 @@ namespace CSUnityMCP
             filmProblem = null;
             brought = false;
             since = EditorApplication.timeSinceStartup;
-            host.StartCoroutine(Film(film, count, seconds, act));
+            if (fps > 0)
+                GameClock.Fix(fps);
+            host.StartCoroutine(Film(film, count, seconds, fps, act));
             return null;
         }
 
@@ -291,25 +295,28 @@ namespace CSUnityMCP
             Shots.Clear();
         }
 
-        static IEnumerator Film(int mine, int count, float seconds, Func<string> act)
+        static IEnumerator Film(int mine, int count, float seconds, int fps, Func<string> act)
         {
             var end = new WaitForEndOfFrame();
             int width = Screen.width, height = Screen.height;
             var scale = CellScale(count, width, height);
             int w = Mathf.Max(1, Mathf.RoundToInt(width * scale)), h = Mathf.Max(1, Mathf.RoundToInt(height * scale));
             yield return end;
+            if (fps > 0)
+                yield return end; // the first frame still has a length of its own
             if (!filming || mine != film)
                 yield break;
             filmProblem = act?.Invoke();
             var start = Time.realtimeSinceStartup;
+            var first = Time.frameCount;
             var step = count > 1 ? seconds / (count - 1) : 0;
             for (var due = 0f; filmProblem == null && Shots.Count < count;)
             {
                 yield return end;
                 if (!filming || mine != film)
                     yield break;
-                var now = Time.realtimeSinceStartup - start;
-                if (now < due)
+                var now = fps > 0 ? (float)(Time.frameCount - first) / fps : Time.realtimeSinceStartup - start;
+                if (now < due - 0.0001f)
                     continue;
                 var full = RenderTexture.GetTemporary(width, height, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB);
                 ScreenCapture.CaptureScreenshotIntoRenderTexture(full);
@@ -321,8 +328,8 @@ namespace CSUnityMCP
                     Graphics.Blit(full, small);
                 RenderTexture.ReleaseTemporary(full);
                 Shots.Add(new KeyValuePair<float, RenderTexture>(now, small));
-                due = Mathf.Max(due + step, now + step / 2);
-                if (now >= seconds && Shots.Count > 1)
+                due = fps > 0 ? step * Shots.Count : Mathf.Max(due + step, now + step / 2);
+                if (now >= seconds - 0.0001f && Shots.Count > 1)
                     break;
             }
             // Only read now, because reading would slow the game down meanwhile.
@@ -337,6 +344,7 @@ namespace CSUnityMCP
             problem = filmProblem;
             if (!filming)
             {
+                GameClock.Release();
                 if (problem == null && Cells.Count == 0)
                     problem = "Unity reloaded its scripts before the pictures were finished.";
                 return true;
@@ -355,6 +363,7 @@ namespace CSUnityMCP
                 return false;
             filming = false;
             DropShots();
+            GameClock.Release();
             problem = "The pictures were not finished. The scene may have changed meanwhile, or the game was stopped or paused.";
             return true;
         }

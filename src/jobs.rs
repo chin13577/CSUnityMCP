@@ -1,6 +1,8 @@
 //! Long-running work: compiling with dotnet and running tests in Unity.
 
+use crate::edit::Item;
 use crate::index::snapshot;
+use crate::undo;
 use crate::unity::{self, Bridge, Request, State, TestLine};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
@@ -353,7 +355,31 @@ fn messages(text: &str, root: &Path) -> (Vec<String>, Vec<String>) {
 pub struct TestPlan {
     pub modes: Vec<bool>,
     pub tests: Vec<String>,
+    /// Class names, with or without their namespace.
+    pub classes: Vec<String>,
     pub assemblies: Vec<String>,
+}
+
+/// Regular expressions that fit the full names of just these tests and classes.
+/// Unity compares them with classes as well as with tests, and runs all tests of
+/// a class that fits.
+fn patterns(plan: &TestPlan) -> Vec<String> {
+    let exact = plan.tests.iter().map(|t| format!("^{}$", regex::escape(t)));
+    // On the command line, a semicolon would begin the next one.
+    exact.chain(plan.classes.iter().map(|c| class(c) + "$")).map(|p| p.replace(';', r"\x3B")).collect()
+}
+
+/// A class inside another one is written Outer+Inner. Arguments of a fixture
+/// stand behind its name.
+fn class(name: &str) -> String {
+    format!(r"(^|[.+]){}(<[^(]*>)?(\(.*\))?", regex::escape(name.trim()).replace(r"\.", "[.+]"))
+}
+
+/// Tests and classes that were asked for, but that no test belongs to.
+fn unmatched(plan: &TestPlan, ran: &[String]) -> Vec<String> {
+    let none = |p: String| regex::Regex::new(&p).is_ok_and(|r| !ran.iter().any(|n| r.is_match(n)));
+    let tests = plan.tests.iter().filter(|t| !ran.contains(t));
+    tests.chain(plan.classes.iter().filter(|c| none(class(c) + r"\."))).cloned().collect()
 }
 
 fn mode_name(play: bool) -> &'static str {
@@ -377,11 +403,22 @@ pub fn files(root: &Path) -> Files {
     all
 }
 
-/// Runs the tests, and tells which project files are different afterwards.
-/// Nothing is put back: the user may have been editing at the same time.
+/// Files for its own use that Unity's performance test package deletes after
+/// every test run, also when the project keeps them.
+const SWEPT: [&str; 4] = [
+    "Assets/Resources/PerformanceTestRunInfo.json",
+    "Assets/Resources/PerformanceTestRunInfo.json.meta",
+    "Assets/Resources/PerformanceTestRunSettings.json",
+    "Assets/Resources/PerformanceTestRunSettings.json.meta",
+];
+
+/// Runs the tests, and tells which project files are different afterwards. Only
+/// what is certain to come from the run is put back: the user may have been
+/// editing at the same time.
 pub fn tests(job: &Job, root: &Path, editor: Option<PathBuf>, plan: TestPlan) -> Result<String, String> {
     let before = files(root);
-    let result = run_tests(job, root, editor, plan);
+    let kept: Vec<(&str, Vec<u8>)> = SWEPT.iter().filter_map(|p| Some((*p, std::fs::read(root.join(p)).ok()?))).collect();
+    let mut result = run_tests(job, root, editor, plan);
     let mut after = files(root);
     if result.is_ok() {
         // Unity cleans up after it has reported the results.
@@ -395,6 +432,23 @@ pub fn tests(job: &Job, root: &Path, editor: Option<PathBuf>, plan: TestPlan) ->
                 break;
             }
         }
+    }
+    let gone: Vec<Item> =
+        kept.into_iter().filter(|(p, _)| !root.join(p).exists()).map(|(p, b)| Item { path: p.into(), before: Some(b), after: None }).collect();
+    if !gone.is_empty() {
+        let what = format!("Unity's performance test package deleted its {} files in Assets/Resources", gone.len());
+        let note = match undo::restore(root, &gone) {
+            Ok(_) => {
+                for i in &gone {
+                    if let Some(s) = before.get(&i.path) {
+                        after.insert(i.path.clone(), *s);
+                    }
+                }
+                format!("{what}, as after every run; they were put back.\n")
+            }
+            Err(e) => format!("{what} ({}). NOT PUT BACK: {e}\n", gone.iter().map(|i| i.path.as_str()).collect::<Vec<_>>().join(", ")),
+        };
+        result = result.map(|r| r + &note).map_err(|e| format!("{e}\n{}", note.trim_end()));
     }
     match (changes(&before, &after), result) {
         (None, Ok(r)) => Ok(format!("{r}Project files: none were added, deleted or written during the run\n")),
@@ -428,6 +482,11 @@ pub fn changes(before: &Files, after: &Files) -> Option<String> {
 
 fn run_tests(job: &Job, root: &Path, editor: Option<PathBuf>, plan: TestPlan) -> Result<String, String> {
     let mut out = String::new();
+    let mut ran = Some(vec![]);
+    let mut note = |lines: Option<&Vec<TestLine>>| match (&mut ran, lines) {
+        (Some(all), Some(l)) => all.extend(l.iter().map(|l| l.name.clone())),
+        _ => ran = None,
+    };
     match unity::state(root)? {
         State::Batch(pid) => {
             return Err(format!("Another windowless Unity (process {pid}) is already using this project. Try again when it is done."));
@@ -435,7 +494,9 @@ fn run_tests(job: &Job, root: &Path, editor: Option<PathBuf>, plan: TestPlan) ->
         State::Open(pid) => {
             out.push_str("Ran in: the Unity editor that is already open\n");
             for play in &plan.modes {
-                match in_editor(job, root, pid, *play, &plan)? {
+                let done = in_editor(job, root, pid, *play, &plan, &mut out)?;
+                note(done.as_ref());
+                match done {
                     Some(lines) => summary(mode_name(*play), &lines, &mut out),
                     None => {
                         out.push_str("Cancelled. The editor was left open.\n");
@@ -448,7 +509,9 @@ fn run_tests(job: &Job, root: &Path, editor: Option<PathBuf>, plan: TestPlan) ->
             let editor = editor.ok_or("The Unity version this project uses is not installed in Unity Hub. Set CSUNITYMCP_EDITOR to its Unity.exe.")?;
             out.push_str("Ran in: a separate Unity without a window (the project was not open)\n");
             for play in &plan.modes {
-                match in_batch(job, root, &editor, *play, &plan)? {
+                let done = in_batch(job, root, &editor, *play, &plan)?;
+                note(done.as_ref());
+                match done {
                     Some(lines) => summary(mode_name(*play), &lines, &mut out),
                     None => {
                         out.push_str("Cancelled. The windowless Unity was stopped, so the project can be opened again.\n");
@@ -457,6 +520,10 @@ fn run_tests(job: &Job, root: &Path, editor: Option<PathBuf>, plan: TestPlan) ->
                 }
             }
         }
+    }
+    let missing = ran.map(|r| unmatched(&plan, &r)).unwrap_or_default();
+    if !missing.is_empty() {
+        let _ = writeln!(out, "NO TESTS FOUND for {}. Check the names, and whether mode is right.", missing.join(", "));
     }
     Ok(out)
 }
@@ -484,19 +551,13 @@ fn summary(mode: &str, lines: &[TestLine], out: &mut String) {
     if count("Failed") > 30 {
         let _ = writeln!(out, "... {} more failures", count("Failed") - 30);
     }
-    let passed: Vec<&str> = lines.iter().filter(|l| l.result == "Passed").map(|l| l.name.as_str()).collect();
-    for p in passed.iter().take(20) {
-        let _ = writeln!(out, "passed {p}");
-    }
-    if passed.len() > 20 {
-        let _ = writeln!(out, "... {} more passed", passed.len() - 20);
-    }
     for l in lines.iter().filter(|l| l.result == "Skipped" || l.result == "Inconclusive").take(10) {
         let _ = writeln!(out, "{} {} {}", l.result.to_lowercase(), l.name, l.message.trim().lines().next().unwrap_or(""));
     }
 }
 
-fn in_editor(job: &Job, root: &Path, pid: u32, play: bool, plan: &TestPlan) -> Result<Option<Vec<TestLine>>, String> {
+/// Adds to `out` what else the user should know.
+fn in_editor(job: &Job, root: &Path, pid: u32, play: bool, plan: &TestPlan, out: &mut String) -> Result<Option<Vec<TestLine>>, String> {
     const MISSING: &str = "This project is open in Unity, but the csunitymcp test add-on is not answering, so no tests were run. Either it is not installed (see README: add it to Packages/manifest.json), or Unity is busy or showing a dialog. The editor was not touched.";
     let bridge = Bridge::new(root);
     job.note("waiting for the open Unity editor to answer");
@@ -523,8 +584,13 @@ fn in_editor(job: &Job, root: &Path, pid: u32, play: bool, plan: &TestPlan) -> R
     if !beat.unsaved.is_empty() {
         return Err(format!("Unity has unsaved work in {}. No tests were run and nothing was saved or discarded. Save it in Unity, then ask again.", beat.unsaved.join(", ")));
     }
+    // An older add-on would not know about classes and run every test.
+    if !plan.classes.is_empty() && !beat.can_pick_classes {
+        return Err("The csunitymcp package in this Unity project is too old to pick tests by class, so no tests were run. Update it in Window > CSUnityMCP, or give full test names.".into());
+    }
     let id = format!("{}-{}-{}", std::process::id(), job.id, mode_name(play));
-    let request = Request { id: id.clone(), play_mode: play, tests: plan.tests.clone(), assemblies: plan.assemblies.clone() };
+    let (tests, groups) = if plan.classes.is_empty() { (plan.tests.clone(), vec![]) } else { (vec![], patterns(plan)) };
+    let request = Request { id: id.clone(), play_mode: play, tests, groups, assemblies: plan.assemblies.clone() };
     bridge.send(&request).map_err(|e| format!("cannot reach the add-on: {e}"))?;
     let mut asked_to_stop: Option<Instant> = None;
     let mut last_alive = Instant::now();
@@ -534,7 +600,12 @@ fn in_editor(job: &Job, root: &Path, pid: u32, play: bool, plan: &TestPlan) -> R
             match r.status.as_str() {
                 "progress" => job.note(format!("{} in the open editor, {} tests finished", mode_name(play), r.finished)),
                 "done" if asked_to_stop.is_some() => return Ok(None),
-                "done" => return Ok(Some(r.tests)),
+                "done" => {
+                    if !r.message.is_empty() {
+                        let _ = writeln!(out, "{}", r.message);
+                    }
+                    return Ok(Some(r.tests));
+                }
                 _ => return Err(r.message),
             }
         }
@@ -571,8 +642,9 @@ fn in_batch(job: &Job, root: &Path, editor: &Path, play: bool, plan: &TestPlan) 
     let mut cmd = Command::new(editor);
     cmd.args(["-runTests", "-batchmode", "-projectPath"]).arg(root);
     cmd.args(["-testPlatform", mode_name(play), "-testResults"]).arg(&results).arg("-logFile").arg(&log);
-    if !plan.tests.is_empty() {
-        cmd.args(["-testFilter", &plan.tests.join(";")]);
+    let wanted = patterns(plan);
+    if !wanted.is_empty() {
+        cmd.args(["-testFilter", &wanted.join(";")]);
     }
     if !plan.assemblies.is_empty() {
         cmd.args(["-assemblyNames", &plan.assemblies.join(";")]);
@@ -688,13 +760,32 @@ mod tests {
     }
 
     #[test]
+    fn classes_are_picked_by_their_name_alone() {
+        let plan = |tests: &[&str], classes: &[&str]| {
+            let own = |l: &[&str]| l.iter().map(|s| s.to_string()).collect();
+            patterns(&TestPlan { modes: vec![], tests: own(tests), classes: own(classes), assemblies: vec![] })
+        };
+        let fits = |p: &[String], name: &str| p.iter().any(|p| regex::Regex::new(p).unwrap().is_match(name));
+        let p = plan(&[], &["CartTests"]);
+        assert!(["CartTests", "Shop.Tests.CartTests", "Shop.Outer+CartTests", "Shop.CartTests(\"a.b\",2)", "Shop.CartTests<Int32>"].iter().all(|n| fits(&p, n)));
+        assert!(!["Shop.CartTestsMore", "Shop.MyCartTests", "Shop.CartTests.Adds", "Shop.Other(\"a.CartTests\")"].iter().any(|n| fits(&p, n)));
+        assert!(fits(&plan(&[], &["Outer.Inner"]), "Shop.Outer+Inner") && !fits(&plan(&[], &["Shop.CartTests"]), "Bank.CartTests"));
+        let ran = ["Shop.CartTests(\"a\").Adds".to_string(), "Shop.Outer+Inner.Deep".into()];
+        let own = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let wanted = TestPlan { modes: vec![], tests: own(&["A.B"]), classes: own(&["CartTests", "Outer.Inner", "Outer", "Adds"]), assemblies: vec![] };
+        assert_eq!(unmatched(&wanted, &ran), ["A.B", "Outer", "Adds"]);
+        let p = plan(&["A.T(\"x;y\")"], &["B"]);
+        assert!(fits(&p, "A.T(\"x;y\")") && fits(&p, "N.B") && !fits(&p, "A.T(\"x;y\")2") && p.iter().all(|p| !p.contains(';')));
+    }
+
+    #[test]
     fn crash_backups_are_left_alone() {
         let d = std::env::temp_dir().join(format!("csum-backup-{}", std::process::id()));
         let backup = d.join("Temp/__Backupscenes/0.backup");
         std::fs::create_dir_all(backup.parent().unwrap()).unwrap();
         std::fs::write(&backup, "scene").unwrap();
         let root = d.clone();
-        let plan = TestPlan { modes: vec![true], tests: vec![], assemblies: vec![] };
+        let plan = TestPlan { modes: vec![true], tests: vec![], classes: vec![], assemblies: vec![] };
         let job = Jobs::default().start("t", move |j| tests(j, &root, Some("does-not-exist.exe".into()), plan)).unwrap();
         assert!(job.report(Duration::from_secs(20)).contains("scene backups"));
         assert!(backup.exists());

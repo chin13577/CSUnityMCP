@@ -96,6 +96,10 @@ pub struct Heartbeat {
     pub can_play: bool,
     #[serde(default)]
     pub can_run_code: bool,
+    #[serde(default)]
+    pub can_pick_classes: bool,
+    #[serde(default)]
+    pub can_record: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -104,6 +108,8 @@ pub struct Request {
     pub id: String,
     pub play_mode: bool,
     pub tests: Vec<String>,
+    /// Regular expressions, see jobs::patterns.
+    pub groups: Vec<String>,
     pub assemblies: Vec<String>,
 }
 

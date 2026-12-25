@@ -91,27 +91,33 @@ impl From<String> for Refused {
 
 /// Sends one request to the add-on of an open editor.
 pub fn ask(root: &Path, body: Value, finish: Duration, job: Option<&Job>) -> Result<Answer, String> {
-    request(root, body, finish, job).map_err(|r| r.why)
+    ask_until(root, body, finish, &|| job.is_some_and(Job::cancelled))
 }
 
-fn request(root: &Path, mut body: Value, finish: Duration, job: Option<&Job>) -> Result<Answer, Refused> {
+/// The same; gives up as soon as `stop` says so.
+pub fn ask_until(root: &Path, body: Value, finish: Duration, stop: &dyn Fn() -> bool) -> Result<Answer, String> {
+    request(root, body, finish, stop).map_err(|r| r.why)
+}
+
+fn request(root: &Path, mut body: Value, finish: Duration, stop: &dyn Fn() -> bool) -> Result<Answer, Refused> {
     let pid = match unity::state(root)? {
         State::Open(pid) => pid,
         State::Batch(pid) => return Err(format!("A windowless Unity (process {pid}) is using this project. Try again when it is done.").into()),
         State::Closed => return Err("This project is not open in Unity. play_mode with action=start opens it.".to_string().into()),
     };
     let bridge = Bridge::new(root);
-    let stop = || job.is_some_and(Job::cancelled);
-    let beat = bridge.ready(pid, Duration::from_secs(60), &stop).ok_or(Refused {
+    let beat = bridge.ready(pid, Duration::from_secs(60), stop).ok_or(Refused {
         later: true,
         why: "This project is open in Unity, but the csunitymcp add-on is not answering. Either it is not installed, or Unity is busy or showing a dialog. Nothing was done.".into(),
     })?;
     let code = body["op"].as_str().is_some_and(|o| o.starts_with("code"));
-    if !beat.can_play || code && !beat.can_run_code {
+    // An older add-on would take pictures by real time without a word.
+    let steps = body["op"] == "record" || body["fps"].as_u64().is_some_and(|f| f > 0);
+    if !beat.can_play || code && !beat.can_run_code || steps && !beat.can_record {
         return Err("The csunitymcp package in this Unity project is too old for this. Update it in Window > CSUnityMCP.".to_string().into());
     }
     body["scene"] = body.get("scene").cloned().unwrap_or(json!(""));
-    let a: Answer = bridge.exchange(pid, "ask.json", "answer.json", body, finish, &stop).map_err(|m| Refused {
+    let a: Answer = bridge.exchange(pid, "ask.json", "answer.json", body, finish, stop).map_err(|m| Refused {
         later: matches!(m, Miss::Busy | Miss::Withdrawn | Miss::Unconfirmed),
         why: match m {
             Miss::Busy => "Unity has not finished an earlier request yet. Try again.".to_string(),
@@ -150,6 +156,9 @@ impl Game {
         *self.before.lock().unwrap_or_else(|e| e.into_inner()) = Some(before);
         std::thread::sleep(Duration::from_millis(1500));
         let _ = writeln!(out, "{}", a.describe());
+        for n in &a.notes {
+            let _ = writeln!(out, "{n}");
+        }
         out.push_str(&problems(root, from));
         Ok(out)
     }
@@ -238,14 +247,21 @@ pub fn sizes(root: &Path, sizes: &[[u32; 2]]) -> Result<(String, Vec<u8>), Strin
 }
 
 /// Pictures over some time, on one sheet, from right after a click if one is given.
-pub fn film(root: &Path, frames: u32, seconds: f64, click: Option<String>) -> Result<(String, Vec<u8>), String> {
+/// With `fps`, by the time of the game, which goes on by the same step in every frame.
+pub fn film(root: &Path, frames: u32, seconds: f64, fps: Option<u32>, click: Option<String>) -> Result<(String, Vec<u8>), String> {
     let (frames, seconds) = (frames.clamp(2, 30), seconds.clamp(0.05, 10.0));
     let what = click.as_ref().map_or(String::new(), |c| format!(" right after a click on {c}"));
-    let body = json!({"op": "film", "count": frames, "seconds": seconds, "target": click.unwrap_or_default()});
-    let a = ask(root, body, Duration::from_secs(seconds as u64 + 30), None)
+    let body = json!({"op": "film", "count": frames, "seconds": seconds, "fps": fps.unwrap_or(0), "target": click.unwrap_or_default()});
+    let longest = seconds * if fps.is_some() { 6.0 } else { 1.0 };
+    let a = ask(root, body, Duration::from_secs(longest as u64 + 30), None)
         .map_err(|e| e.replace("the same call with ask_user uses it", "ui_action with ask_user=true uses it, and this call works after that"))?;
-    let few = if a.text == frames.to_string() { "" } else { " The game drew too slowly for all of them." };
-    Ok((format!("{} of {frames} pictures over {seconds} s{what}, each with its real time.{few}\n{}", a.text, a.describe()), sheet(root)?))
+    let few = match fps {
+        _ if a.text == frames.to_string() => "",
+        Some(_) => " There are no more frames in that time; a higher fps gives more.",
+        None => " The game drew too slowly for all of them.",
+    };
+    let time = fps.map_or("its real time".to_string(), |f| format!("its game time, at {f} frames per second"));
+    Ok((format!("{} of {frames} pictures over {seconds} s{what}, each with {time}.{few}\n{}", a.text, a.describe()), sheet(root)?))
 }
 
 /// Real sizes of a UI object and what is in it, and which stored values keep
@@ -271,7 +287,7 @@ pub fn wait(job: &Job, root: &Path, until: &str, target: &str, limit: Duration) 
     // Since when it has been so, and since when it has stood where it is.
     let (mut so, mut still): (Option<Instant>, Option<(String, Instant)>) = (None, None);
     loop {
-        match request(root, json!({"op": "look", "text": until, "target": target}), Duration::from_secs(10), Some(job)) {
+        match request(root, json!({"op": "look", "text": until, "target": target}), Duration::from_secs(10), &|| job.cancelled()) {
             _ if job.cancelled() => return Ok("Waiting was cancelled. The game goes on.".into()),
             Ok(a) if a.how == "yes" => {
                 let since = *so.get_or_insert_with(Instant::now);

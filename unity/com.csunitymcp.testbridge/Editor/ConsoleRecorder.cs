@@ -49,17 +49,30 @@ namespace CSUnityMCP
             playing = EditorApplication.isPlayingOrWillChangePlaymode;
             Application.logMessageReceivedThreaded += Add;
             CompilationPipeline.assemblyCompilationFinished += Compiled;
-            EditorApplication.playModeStateChanged += _ => playing = EditorApplication.isPlayingOrWillChangePlaymode;
+            EditorApplication.playModeStateChanged += _ => { playing = EditorApplication.isPlayingOrWillChangePlaymode; Listen(); };
             AssemblyReloadEvents.beforeAssemblyReload += Save;
             EditorApplication.quitting += Save;
             EditorApplication.update += () =>
             {
+                if (!playing)
+                    Listen();
                 if (EditorApplication.timeSinceStartup < nextWrite)
                     return;
                 nextWrite = EditorApplication.timeSinceStartup + 0.25;
                 Save();
             };
         }
+
+        /// Shortly after a game has ended, Unity stops calling handlers of messages
+        /// although they are still there, until one is added. Taking Add out and in
+        /// again for that could miss some.
+        static void Listen()
+        {
+            Application.logMessageReceivedThreaded += Nothing;
+            Application.logMessageReceivedThreaded -= Nothing;
+        }
+
+        static readonly Application.LogCallback Nothing = (message, stack, type) => { };
 
         static int LastSaved()
         {

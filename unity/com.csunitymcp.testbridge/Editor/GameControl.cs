@@ -28,7 +28,7 @@ namespace CSUnityMCP
             public bool again;
             public bool at;
             public float x, y, seconds;
-            public int count;
+            public int count, fps;
             public long timeMs;
         }
 
@@ -78,6 +78,8 @@ namespace CSUnityMCP
         }
 
         internal static bool Working => Step != "";
+        /// A request is loading changed files, and scripts with them.
+        internal static bool Refreshing => Step == "refresh" || Step == "code prepare";
         /// How to go on while a game is running.
         internal static string HowToStop => Ours ? " play_mode stop ends it."
             : " The user started it: if they agree, play_mode stop with ask_user ends it.";
@@ -215,12 +217,22 @@ namespace CSUnityMCP
                 case "film":
                     if (string.IsNullOrEmpty(ask.target) ? !Running() : NotOurs())
                         return;
-                    cannot = EditorApplication.isPaused ? "The game is paused, so nothing moves." : Pictures.StartFilm(ask.count, ask.seconds,
+                    cannot = EditorApplication.isPaused ? "The game is paused, so nothing moves." : Pictures.StartFilm(ask.count, ask.seconds, ask.fps,
                         string.IsNullOrEmpty(ask.target) ? (Func<string>)null : () => Use(new Ask { op = "click", target = ask.target }, out _));
                     if (cannot != null)
                         Reply("refused", cannot);
                     else
                         Step = "film";
+                    break;
+                case "record":
+                    if (NotOurs())
+                        return;
+                    cannot = EditorApplication.isPaused ? "The game is paused, so nothing moves."
+                        : Recorder.Start(ask.text, name => Use(new Ask { op = "click", target = name }, out _));
+                    if (cannot != null)
+                        Reply("refused", cannot);
+                    else
+                        Step = "record";
                     break;
                 case "measure":
                     var causes = new List<string>();
@@ -267,7 +279,8 @@ namespace CSUnityMCP
                     Reply(problem == null ? "done" : "refused", problem ?? "", null, 0, 0, a => a.text = remark);
                     break;
                 case "restore":
-                    var refusal = CodeRunner.Obstacle(false, " Nothing was changed.") ?? FileRestorer.Restore(ask.target);
+                    var refusal = (FileRestorer.OnlyAdds(ask.target) && !TestBridge.Testing ? null : CodeRunner.Obstacle(false, " Nothing was changed."))
+                        ?? FileRestorer.Restore(ask.target);
                     Reply(refusal == null ? "done" : "refused", refusal ?? "");
                     break;
                 case "code prepare":
@@ -291,13 +304,8 @@ namespace CSUnityMCP
                     }
                     // Named first, so that an answer goes out whatever the code does.
                     Step = "code run";
-                    var outcome = CodeRunner.Run(ask.target, ask.seconds);
-                    Reply("done", "", null, 0, 0, a =>
-                    {
-                        a.how = outcome.how;
-                        a.text = outcome.text;
-                        a.notes = outcome.notes;
-                    });
+                    CodeRunner.Start(ask.target, ask.seconds);
+                    ReplyWhenEnded();
                     break;
                 default: Reply("refused", $"This version of the package does not know \"{ask.op}\"."); break;
             }
@@ -308,24 +316,28 @@ namespace CSUnityMCP
             switch (Step)
             {
                 case "refresh":
-                    if (Busy)
+                    if (Busy || ScriptReload.Settling)
                         return;
+                    ScriptReload.PutBackLate();
                     if (EditorUtility.scriptCompilationFailed)
-                        Reply("refused", "The project does not compile, so the game was not started. compile_check or console_log shows the errors.");
+                        Reply("refused", "The project does not compile, so the game was not started." + ScriptReload.Errors());
                     else if (!CannotPlay())
                         Enter();
                     break;
                 case "code prepare":
-                    if (Busy)
+                    if (Busy || ScriptReload.Settling)
                         return;
+                    ScriptReload.PutBackLate();
                     if (EditorUtility.scriptCompilationFailed)
-                        Reply("refused", "The project does not compile, so the code was not run. compile_check or console_log shows the errors.");
+                        Reply("refused", "The project does not compile, so the code was not run." + ScriptReload.Errors());
                     else
                         Reply("done", "", null, 0, 0, a => a.references = CodeRunner.References());
                     break;
                 case "code run":
-                    // Only seen when scripts were reloaded while the code ran.
-                    Reply("refused", "Unity reloaded its scripts before the code had answered. Check what it did before running it again.");
+                    if (CodeRunner.Running)
+                        ReplyWhenEnded();
+                    else
+                        Reply("refused", "Unity reloaded its scripts before the code had answered. Check what it did before running it again.");
                     break;
                 case "sizes":
                     string problem;
@@ -343,8 +355,20 @@ namespace CSUnityMCP
                         ReplyPictures(problem);
                     break;
                 case "film":
-                    if (Pictures.FilmDone(Current.seconds, out problem))
+                    if (Pictures.FilmDone(Current.seconds * (Current.fps > 0 ? 6 : 1), out problem))
                         ReplyPictures(problem);
+                    break;
+                case "record":
+                    if (Recorder.Done(Waited, out problem, out var code, out var notes))
+                        Reply(problem == null ? "done" : "refused", problem ?? "", null, 0, 0, a =>
+                        {
+                            a.width = Recorder.Frames;
+                            a.how = code?.how ?? "";
+                            a.text = code?.text ?? "";
+                            a.notes = new List<string>(notes);
+                            if (code != null)
+                                a.notes.AddRange(code.notes);
+                        });
                     break;
                 case "enter":
                     if (EditorApplication.isPlaying && (EditorApplication.isPaused || Time.frameCount > 5 && Waited > 1))
@@ -381,6 +405,19 @@ namespace CSUnityMCP
                             : "Unity did not deliver a picture of the Game view.");
                     break;
             }
+        }
+
+        /// Code can go on over many frames; then this is asked again.
+        static void ReplyWhenEnded()
+        {
+            var outcome = CodeRunner.Ended(Path.Combine(Path.GetDirectoryName(Current.target), "cancel"));
+            if (outcome != null)
+                Reply("done", "", null, 0, 0, a =>
+                {
+                    a.how = outcome.how;
+                    a.text = outcome.text;
+                    a.notes = outcome.notes;
+                });
         }
 
         static void ReplyPictures(string problem)
@@ -1054,6 +1091,8 @@ namespace CSUnityMCP
                 width = width, height = height, elements = elements ?? new List<Element>(),
             };
             more?.Invoke(answer);
+            if (status == "done" && (Current.op == "play" || Current.op == "code run") && ScriptReload.TakeNote() is string note)
+                answer.notes.Add(note);
             var versions = OtherVersion(Current.server);
             if (versions != null && status == "refused")
                 answer.message += "\n" + versions;

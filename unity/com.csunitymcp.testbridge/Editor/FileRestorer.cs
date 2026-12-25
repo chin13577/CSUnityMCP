@@ -22,13 +22,18 @@ namespace CSUnityMCP
             public List<Entry> files = new List<Entry>();
         }
 
+        static List<Entry> Read(string listFile) => JsonUtility.FromJson<Listing>(File.ReadAllText(listFile)).files;
+
+        /// Only brings back files that are missing now, which cannot touch anyone's work.
+        internal static bool OnlyAdds(string listFile) => Read(listFile).TrueForAll(f => f.now == "" && f.then != "");
+
         /// Returns why nothing was done, or null.
         internal static string Restore(string listFile)
         {
             const string Nothing = " Nothing was changed.";
             if (EditorApplication.isPlayingOrWillChangePlaymode)
                 return "Unity is in Play Mode. The game was not stopped." + Nothing + GameControl.HowToStop;
-            var files = JsonUtility.FromJson<Listing>(File.ReadAllText(listFile)).files;
+            var files = Read(listFile);
             var stage = PrefabStageUtility.GetCurrentPrefabStage();
             foreach (var f in files)
             {

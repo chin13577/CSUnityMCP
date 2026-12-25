@@ -7,6 +7,7 @@ mod game;
 mod index;
 mod jobs;
 mod query;
+mod record;
 mod scene;
 mod undo;
 mod unity;
@@ -32,6 +33,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 type Reply = Result<String, String>;
+
+/// On one line, and not too long for a question.
+fn flat(s: &str, n: usize) -> String {
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.chars().count() > n { s.chars().take(n).collect::<String>() + "..." } else { s }
+}
+
+/// What the job of run_csharp is called.
+const CODE: &str = "C# code";
+const RECORDING: &str = "recording the game";
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct OutlineArgs {
@@ -128,6 +139,9 @@ struct TestArgs {
     mode: Mode,
     /// Full test names, such as Game.Tests.InventoryTests.AddsItem. Default: all.
     tests: Option<Vec<String>>,
+    /// All tests of these classes, such as InventoryTests, or Game.Tests.InventoryTests if several have that name.
+    /// Together with tests, both are run.
+    classes: Option<Vec<String>>,
     /// Test assembly names. Default: all.
     assemblies: Option<Vec<String>>,
 }
@@ -258,6 +272,9 @@ struct PictureArgs {
     frames: Option<u32>,
     /// For frames: over how long. Default 0.5, at most 10.
     seconds: Option<f64>,
+    /// For frames: count seconds in the time of the game, which goes on by 1/fps s in every frame, 10 to 120. Then the
+    /// same picture of two runs shows the same moment, however slow the computer is. Without it, real time.
+    fps: Option<u32>,
     /// For frames: click this first, named as in ui_action, and begin right after it. In a game the user started,
     /// use ui_action with ask_user once before.
     click: Option<String>,
@@ -329,10 +346,51 @@ struct UiArgs {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+struct RecordArgs {
+    /// What to record: names as in the hierarchy, or ends of paths such as Arena/Hero, at most 20. Ones that appear later
+    /// are recorded from then on, copies as Hero, Hero#2 and so on. Each gets its position, whether it is active, and the
+    /// state of its Animator with its normalised time. Leave it out to only compare two recordings.
+    objects: Option<Vec<String>>,
+    /// More to record of each object: Component.member, such as Health.current or Unit.target.name, also private ones, at most 20.
+    values: Option<Vec<String>>,
+    /// Sets off what is to be recorded, right after frame 0: a click, named as in ui_action.
+    click: Option<String>,
+    /// The same with C# code, as in run_csharp. The recording ends when what it awaits has ended.
+    /// Whatever moved before frame 0 is elsewhere in every run. So let the code load the scene anew, wait until it is
+    /// ready, and call Record(): frame 0 is the frame of that call, and what comes before is not recorded.
+    code: Option<String>,
+    /// Instead of code: a file that holds it, as in run_csharp.
+    file: Option<String>,
+    /// With code or file: one short sentence for the user, in their language, about what it does.
+    purpose: Option<String>,
+    /// Needed with code or file, with the meaning it has in run_csharp.
+    ask_user: Option<bool>,
+    /// How many frames after the first. Default 120, at most 3600.
+    frames: Option<u32>,
+    /// Frames per second of game time, 10 to 120, default 30. Must be the same in recordings that are compared.
+    fps: Option<u32>,
+    /// Starts UnityEngine.Random with this number at frame 0, so that two runs draw the same lots.
+    seed: Option<i32>,
+    /// Name to keep the recording under, such as before. Replaces one of that name. Default latest.
+    name: Option<String>,
+    /// Name of an earlier recording to compare this one with.
+    compare_to: Option<String>,
+    /// Numbers that differ by no more than this count as alike. Default 0.001.
+    tolerance: Option<f64>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
 struct CodeArgs {
     /// C# statements, as in a method body; return a value to see it. using lines may stand at the top.
     /// UnityEngine, UnityEditor, their SceneManagement, System, IO, Linq and Generic are already there.
-    code: String,
+    /// It may take many frames and load scenes: use await, or return what a function such as async UniTask<string> Go()
+    /// or IEnumerator Go() gives. Then the answer comes when that has ended, with its result or exception.
+    /// Outside Play Mode, Awaitable and EditorApplication.delayCall stand still while Unity is in the background:
+    /// use UniTask.Delay or System.Threading.Tasks.Task.Delay there.
+    code: Option<String>,
+    /// Instead of code: a file that holds it, with the full path or one from the project folder. For long code that is
+    /// run again and again. Keep it outside Assets, because Unity would compile it there.
+    file: Option<String>,
     /// One short sentence for the user, in their language: what the code does and what it changes.
     purpose: String,
     /// true: the user is asked first. false only if the code just reads, or does exactly what the user
@@ -343,7 +401,8 @@ struct CodeArgs {
     /// Beside unsaved work, code that saves, opens or closes scenes or calls AssetDatabase.SaveAssets needs ask_user=true,
     /// because that saves or loses their work. AssetDatabase.SaveAssetIfDirty saves a single asset.
     beside_user: Option<bool>,
-    /// The code is stopped after this long. Default 30, at most 600.
+    /// The code is stopped after this long. Default 30, at most 600. What it awaits can only be stopped if it is given
+    /// Stop, a CancellationToken that is there for this: await UniTask.Delay(1000, cancellationToken: Stop).
     seconds: Option<u64>,
 }
 
@@ -464,6 +523,33 @@ impl Server {
         tokio::task::spawn_blocking(move || f(&root)).await.map_err(|e| e.to_string())?
     }
 
+    /// The code to run, and where it comes from.
+    fn code(&self, code: Option<String>, file: Option<&String>) -> Result<(String, String), String> {
+        let (code, from) = match (code, file) {
+            (Some(c), None) => (c, String::new()),
+            (None, Some(f)) => (code::read(&self.root, f)?, format!(" from {f}")),
+            _ => return Err("Give either code or file.".into()),
+        };
+        if code.trim().is_empty() { Err("There is no code to run.".into()) } else { Ok((code, from)) }
+    }
+
+    /// Asks the user about code; `near` tells what of theirs it runs beside.
+    async fn may_run(&self, asker: Asker, code: &str, from: &str, purpose: &str, near: &str) -> Result<Option<InputRequiredResult>, String> {
+        let question = format!("Run C# code in Unity, project {}? {}{near}\nThe code{from}, {} lines: {}", self.root.display(), flat(purpose, 160), code.trim().lines().count(), flat(code, 400));
+        self.approved(asker, format!("run {code}"), question).await
+    }
+
+    /// Unity does one thing at a time: while C# code goes on there, it takes no
+    /// other request, and asking would only end in "it does not react".
+    fn free(&self) -> Result<(), String> {
+        match self.jobs.get(None) {
+            Ok(j) if j.running() && (j.what == CODE || j.what == RECORDING) => {
+                Err(format!("Job {} ({}) is still running in Unity, which does one thing at a time. Wait for it with job_status, or stop it with job_cancel.", j.id, j.what))
+            }
+            _ => Ok(()),
+        }
+    }
+
     async fn wait(job: jobs::Job, seconds: u64) -> Reply {
         tokio::task::spawn_blocking(move || job.report(Duration::from_secs(seconds))).await.map_err(|e| e.to_string())
     }
@@ -523,7 +609,7 @@ impl Server {
         Self::wait(job, 45).await
     }
 
-    #[tool(description = "Run Unity tests and report which passed or failed, with messages, and which project files changed meanwhile. Uses the Unity editor if the project is open in it, otherwise starts Unity without a window. Returns a job to follow with job_status.")]
+    #[tool(description = "Run Unity tests: all, or those of some classes. Reports how many passed, each failure with its message, and which project files changed meanwhile. Uses the Unity editor if the project is open in it, otherwise starts Unity without a window. Returns a job to follow with job_status.")]
     async fn run_tests(&self, Parameters(a): Parameters<TestArgs>) -> Reply {
         let editor = self.editor().await?;
         let plan = TestPlan {
@@ -533,6 +619,7 @@ impl Server {
                 Mode::Both => vec![false, true],
             },
             tests: a.tests.unwrap_or_default(),
+            classes: a.classes.unwrap_or_default(),
             assemblies: a.assemblies.unwrap_or_default(),
         };
         let root = self.root.clone();
@@ -560,6 +647,7 @@ impl Server {
 
     #[tool(description = "Write a prepared change to disk. You decide with ask_user whether the user is asked first. Refused when the file changed after the preview, or when Unity has unsaved work in it.")]
     async fn change_apply(&self, context: RequestContext<RoleServer>, RequestState(state): RequestState, InputResponses(replies): InputResponses, Parameters(a): Parameters<ApplyArgs>) -> Asked {
+        self.free()?;
         let asker = a.ask_user.then_some(Asker { context, state, replies });
         let slot = a.preview.wrapping_sub(1);
         let plan = self.previews.lock().unwrap_or_else(|e| e.into_inner()).get(slot).cloned().flatten();
@@ -577,6 +665,7 @@ impl Server {
 
     #[tool(description = "Put files back to how they were before a change made with change_apply or run_csharp. You decide with ask_user whether the user is asked first. Refused when the file was changed again since.")]
     async fn change_undo(&self, context: RequestContext<RoleServer>, RequestState(state): RequestState, InputResponses(replies): InputResponses, Parameters(a): Parameters<UndoArgs>) -> Asked {
+        self.free()?;
         let asker = a.ask_user.then_some(Asker { context, state, replies });
         if let Some((n, items)) = History::new(&self.root).get_all(a.change)? {
             let list = undo::describe(&items);
@@ -623,6 +712,7 @@ impl Server {
 
     #[tool(description = "Start or stop the game in Unity's Play Mode. Opens Unity minimised if the project is closed. The game talks to the servers and accounts it is set up for, so start it only when the user asked for that or left the work to you; otherwise tell the user and ask first. A game the user started is stopped only when they agree, see ask_user; offer that instead of sending them to Unity.")]
     async fn play_mode(&self, context: RequestContext<RoleServer>, RequestState(state): RequestState, InputResponses(replies): InputResponses, Parameters(a): Parameters<PlayArgs>) -> Asked {
+        self.free()?;
         let game = self.game.clone();
         let starting = matches!(a.action, PlayAction::Start);
         let theirs = match a.ask_user {
@@ -669,16 +759,20 @@ impl Server {
 
     #[tool(description = "Look at Unity's Game view, with its UI: once, in several screen sizes, or as a series that shows how something moves. Outside Play Mode it shows the open scene. With click, the rules of ui_action apply.")]
     async fn game_screenshot(&self, Parameters(a): Parameters<PictureArgs>) -> Asked {
+        self.free()?;
         tokio::time::sleep(Duration::from_secs_f64(a.after_seconds.unwrap_or(0.0).clamp(0.0, 30.0))).await;
         if a.sizes.is_some() && a.frames.is_some() {
             return Err("Give sizes or frames, not both.".into());
+        }
+        if a.fps.is_some() && a.frames.is_none() {
+            return Err("fps belongs to frames.".into());
         }
         if a.click.is_some() && a.frames.is_none() {
             return Err("click belongs to frames. For one picture after a click, use ui_action first.".into());
         }
         let (text, bytes) = match (a.sizes, a.frames) {
             (Some(s), _) => self.unity(move |root| game::sizes(root, &s)).await?,
-            (_, Some(n)) => self.unity(move |root| game::film(root, n, a.seconds.unwrap_or(0.5), a.click)).await?,
+            (_, Some(n)) => self.unity(move |root| game::film(root, n, a.seconds.unwrap_or(0.5), a.fps.map(|f| f.clamp(10, 120)), a.click)).await?,
             _ => self.unity(game::picture).await?,
         };
         use base64::Engine;
@@ -688,6 +782,7 @@ impl Server {
 
     #[tool(description = "Use the running game's UI: list what can be clicked, click, type into a field, scroll something into view, or measure an object and find out why it cannot be seen. In a game the user started, only when they agree, see ask_user. Never click something that buys, spends, sends, deletes or cannot be undone unless the user named that very action. A general request such as trying every button does not cover it: skip those, and ask the user about them at the end.")]
     async fn ui_action(&self, context: RequestContext<RoleServer>, RequestState(state): RequestState, InputResponses(replies): InputResponses, Parameters(a): Parameters<UiArgs>) -> Asked {
+        self.free()?;
         let op = match a.action {
             UiAct::List => return Ok(said(self.unity(move |root| game::elements(root, a.target.as_deref())).await?)),
             UiAct::Measure => {
@@ -737,22 +832,75 @@ impl Server {
         Self::wait(job, 45).await
     }
 
+    #[tool(description = "Record where objects of the running game are and what they do in every frame, and compare two such runs: which frame differs first, and in what. For checking that a change to a fight or an animation leaves everything else as it was. Game time goes on by the same step in every frame meanwhile. Both runs have to begin in the same state: let code load the scene and call Record() when it is ready. Recordings are CSV files outside the project. With click or code, the rules of ui_action and run_csharp apply.")]
+    async fn game_record(&self, context: RequestContext<RoleServer>, RequestState(state): RequestState, InputResponses(replies): InputResponses, Parameters(a): Parameters<RecordArgs>) -> Asked {
+        let list = |l: Option<Vec<String>>| l.unwrap_or_default().iter().map(|s| s.trim().trim_matches('/').to_string()).filter(|s| !s.is_empty()).collect::<Vec<_>>();
+        let (objects, values) = (list(a.objects), list(a.values));
+        let name = a.name.unwrap_or("latest".into());
+        let tolerance = a.tolerance.unwrap_or(0.001).max(0.0);
+        if objects.len() > 20 || values.len() > 20 {
+            return Err("At most 20 objects and 20 values can be recorded at once.".into());
+        }
+        if a.compare_to.as_ref() == Some(&name) {
+            return Err(format!("{name} cannot be compared with itself. Give this recording another name."));
+        }
+        if objects.is_empty() {
+            let old = a.compare_to.ok_or("Name objects to record, or give name and compare_to to compare two recordings.")?;
+            if a.click.is_some() || a.code.is_some() || a.file.is_some() {
+                return Err("Without objects nothing is recorded, so click, code and file have no use.".into());
+            }
+            let root = self.root.clone();
+            let done = tokio::task::spawn_blocking(move || record::compare_saved(&root, &old, &name, tolerance)).await.map_err(|e| e.to_string())?;
+            return Ok(said(done?));
+        }
+        if let Some(v) = values.iter().find(|v| !v.contains('.')) {
+            return Err(format!("{v} names no member. Write Component.member, such as Health.current."));
+        }
+        self.free()?;
+        let code = if a.code.is_some() || a.file.is_some() {
+            if a.click.is_some() {
+                return Err("Give click or code, not both. Code can click by itself.".into());
+            }
+            let (code, from) = self.code(a.code, a.file.as_ref())?;
+            let (Some(ask), Some(purpose)) = (a.ask_user, a.purpose) else {
+                return Err("With code, purpose and ask_user are needed, as in run_csharp.".into());
+            };
+            if ask && let Some(ask) = self.may_run(Asker { context, state, replies }, &code, &from, &purpose, "").await? {
+                return Ok(ask.into());
+            }
+            Some(code)
+        } else {
+            None
+        };
+        let plan = record::Plan {
+            objects,
+            values,
+            click: a.click,
+            code,
+            frames: a.frames.unwrap_or(120).clamp(1, 3600),
+            fps: a.fps.unwrap_or(30).clamp(10, 120),
+            seed: a.seed,
+            name,
+        };
+        let (root, editor) = (self.root.clone(), self.editor().await?);
+        let against = a.compare_to.map(|c| (c, tolerance));
+        let job = self.jobs.start(RECORDING, move |j| record::run(j, &root, editor, plan, against))?;
+        Ok(said(Self::wait(job, 45).await?))
+    }
+
     #[tool(description = "Run C# inside the Unity editor, for what no other tool here does: look something up, create or change objects and assets, or inspect and drive the running game started with play_mode. Prefer the other tools where they fit. Opens Unity minimised if the project is closed. While the user has unsaved work or plays a game they started, it needs beside_user. The code can do anything on this computer, and change_undo puts back only files in Assets: keep to the project, never delete files, use the network or show dialogs unless the user asked for that. Scene changes are kept only if the code saves them (EditorSceneManager.SaveOpenScenes), assets with AssetDatabase.SaveAssets. Tells which project files changed.")]
     async fn run_csharp(&self, context: RequestContext<RoleServer>, RequestState(state): RequestState, InputResponses(replies): InputResponses, Parameters(a): Parameters<CodeArgs>) -> Asked {
-        if a.code.trim().is_empty() {
-            return Err("There is no code to run.".into());
-        }
+        self.free()?;
+        // Read again when the call is repeated with the user's answer, which is for
+        // this very code.
+        let (code, from) = self.code(a.code, a.file.as_ref())?;
         let beside = a.beside_user.unwrap_or(false);
         let now = if beside { self.unity(game::theirs).await? } else { game::Theirs::default() };
-        let risky = if now.unsaved.is_empty() { vec![] } else { code::endangers(&a.code) };
+        let risky = if now.unsaved.is_empty() { vec![] } else { code::endangers(&code) };
         if !risky.is_empty() && !a.ask_user {
             return Err(format!("The user has unsaved work in {}, and this code calls {}, which can save or lose it. The code was not run. Leave those calls out (AssetDatabase.SaveAssetIfDirty saves a single asset), or set ask_user=true so that the user decides.", now.unsaved, risky.join(", ")));
         }
         if a.ask_user {
-            let flat = |s: &str, n: usize| {
-                let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
-                if s.chars().count() > n { s.chars().take(n).collect::<String>() + "..." } else { s }
-            };
             let mut near = String::new();
             if now.game {
                 near.push_str(" It runs in the game you are playing.");
@@ -761,14 +909,13 @@ impl Server {
                 let what = if risky.is_empty() { "You have unsaved work, which stays as it is" } else { "THIS CAN SAVE OR LOSE your unsaved work" };
                 near.push_str(&format!(" {what}: {}.", flat(&now.unsaved, 160)));
             }
-            let question = format!("Run C# code in Unity, project {}? {}{near}\nThe code, {} lines: {}", self.root.display(), flat(&a.purpose, 160), a.code.trim().lines().count(), flat(&a.code, 400));
-            if let Some(ask) = self.approved(Asker { context, state, replies }, format!("run {}", a.code), question).await? {
+            if let Some(ask) = self.may_run(Asker { context, state, replies }, &code, &from, &a.purpose, &near).await? {
                 return Ok(ask.into());
             }
         }
         let (game, root, editor) = (self.game.clone(), self.root.clone(), self.editor().await?);
         let seconds = a.seconds.unwrap_or(30).clamp(1, 600);
-        let job = self.jobs.start("C# code", move |j| code::run(j, &game, &root, editor, &a.code, seconds, beside))?;
+        let job = self.jobs.start(CODE, move |j| code::run(j, &game, &root, editor, &code, seconds, beside))?;
         Ok(said(Self::wait(job, 45).await?))
     }
 
@@ -777,7 +924,7 @@ impl Server {
         Self::wait(self.jobs.get(a.job)?, a.wait_seconds.unwrap_or(20).min(50)).await
     }
 
-    #[tool(description = "Stop a running job: a compile, tests, the start of the game, or waiting for something in it. A Unity editor the user opened is never closed.")]
+    #[tool(description = "Stop a running job: a compile, tests, the start of the game, waiting for something in it, a recording, or C# code that waits. A Unity editor the user opened is never closed.")]
     async fn job_cancel(&self, Parameters(a): Parameters<CancelArgs>) -> Reply {
         let jobs = self.jobs.clone();
         tokio::task::spawn_blocking(move || jobs.cancel(a.job)).await.map_err(|e| e.to_string())?
@@ -788,7 +935,7 @@ impl Server {
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
         let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(format!(
-            "Reads and tests the Unity project at {}, and changes stored values. Afterwards tell the user what was changed. When a change is refused, tell the user; never edit the asset file directly instead. It can also play the game: play_mode, then ui_action, game_wait, game_screenshot and console_log to check your work, and play_mode stop when done. run_csharp does in the editor what the other tools cannot.",
+            "Reads and tests the Unity project at {}, and changes stored values. Afterwards tell the user what was changed. When a change is refused, tell the user; never edit the asset file directly instead. It can also play the game: play_mode, then ui_action, game_wait, game_screenshot, game_record and console_log to check your work, and play_mode stop when done. run_csharp does in the editor what the other tools cannot.",
             self.root.display()
         ));
         info.server_info = Implementation::new("csunitymcp", env!("CARGO_PKG_VERSION"));
