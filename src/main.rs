@@ -251,7 +251,8 @@ enum PlayAction {
     Status,
     /// Continue after the game was paused by an error.
     Resume,
-    /// Close the Unity that csunitymcp opened. Never one the user opened.
+    /// Close the Unity that csunitymcp opened. Never one the user opened. Without a window, copies of unsaved work
+    /// are kept outside the project; save it before if it should stay.
     CloseUnity,
 }
 
@@ -677,7 +678,7 @@ impl Server {
             graphics: a.graphics.unwrap_or(false),
         };
         let root = self.root.clone();
-        let job = self.jobs.start("tests", move |j| jobs::tests(j, &root, editor, plan))?;
+        let job = self.jobs.start("tests", move |j| game::telling(&root, || jobs::tests(j, &root, editor, plan)))?;
         Self::wait(job, 25).await
     }
 
@@ -792,7 +793,7 @@ impl Server {
                     None => None,
                 };
                 let (root, editor, graphics) = (self.root.clone(), self.editor().await?, a.graphics.unwrap_or(false));
-                let job = self.jobs.start("starting the game", move |j| {
+                let job = self.jobs.start("starting the game", move |j| game::telling(&root, || {
                     if !theirs {
                         return game.start(j, &root, editor, scene, graphics);
                     }
@@ -800,11 +801,11 @@ impl Server {
                     game.stop(&root, true, true)?;
                     let first = |s: String| format!("The game the user had started was stopped.\n{s}");
                     game.start(j, &root, editor, scene, graphics).map(first).map_err(first)
-                })?;
+                }))?;
                 Self::wait(job, 45).await
             }
             PlayAction::Stop => self.unity(move |root| game.stop(root, theirs, false)).await,
-            PlayAction::CloseUnity => self.unity(move |root| game.close(root)).await,
+            PlayAction::CloseUnity => self.unity(move |root| game::telling(root, || game.close(root))).await,
             PlayAction::Status => self.unity(game::status).await,
             PlayAction::Resume => self.unity(game::resume).await,
         };
@@ -984,7 +985,7 @@ impl Server {
         }
         let (root, editor, graphics) = (self.root.clone(), self.editor().await?, a.graphics.unwrap_or(false));
         let seconds = a.seconds.unwrap_or(30).clamp(1, 600);
-        let job = self.jobs.start(CODE, move |j| code::run(j, &root, editor, &code, seconds, beside, graphics))?;
+        let job = self.jobs.start(CODE, move |j| game::telling(&root, || code::run(j, &root, editor, &code, seconds, beside, graphics)))?;
         Ok(said(Self::wait(job, 45).await?))
     }
 

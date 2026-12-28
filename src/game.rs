@@ -367,29 +367,63 @@ pub fn act(root: &Path, op: &str, target: Option<String>, text: Option<String>, 
 
 const PACKAGE: &str = "com.csunitymcp.testbridge";
 
+/// The version that a git address names, such as "...#v0.9.0".
+fn pinned(from: &str) -> Option<(u32, u32, u32)> {
+    let version = from.rsplit_once('#')?.1.trim_start_matches('v');
+    let mut parts = version.split('.').map(|p| p.parse().ok());
+    let version = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(version)
+}
+
+/// Where the project's add-on can be, and the version that the project asks for if it
+/// tells one. None: the project does not use the add-on. No places: not downloaded yet.
+fn package(root: &Path) -> Option<(Vec<PathBuf>, Option<(u32, u32, u32)>)> {
+    let packages = root.join("Packages");
+    let manifest: Value = std::fs::read(packages.join("manifest.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    if packages.join(PACKAGE).is_dir() {
+        return Some((vec![packages.join(PACKAGE)], None));
+    }
+    let from = manifest["dependencies"][PACKAGE].as_str()?;
+    if let Some(path) = from.strip_prefix("file:") {
+        return Some((vec![packages.join(path)], None));
+    }
+    let cached = std::fs::read_dir(root.join("Library/PackageCache")).into_iter().flatten().flatten();
+    let places = cached.filter(|d| d.file_name().to_string_lossy().starts_with(&format!("{PACKAGE}@"))).map(|d| d.path()).collect();
+    Some((places, pinned(from)))
+}
+
 /// Why opening Unity would be of no use: without the add-on, or with one from
 /// before the game could be played, nothing could control or close it.
 fn unusable(root: &Path, needs: &str) -> Option<String> {
-    let packages = root.join("Packages");
-    let manifest: Value = std::fs::read(packages.join("manifest.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let mut places = vec![];
-    if packages.join(PACKAGE).is_dir() {
-        places.push(packages.join(PACKAGE));
-    } else {
-        let Some(from) = manifest["dependencies"][PACKAGE].as_str() else {
-            return Some("The csunitymcp package is not installed in this Unity project, so Unity was not opened. The README of csunitymcp tells how to add it.".into());
-        };
-        if let Some(path) = from.strip_prefix("file:") {
-            places.push(packages.join(path));
-        } else if let Ok(all) = std::fs::read_dir(root.join("Library/PackageCache")) {
-            places.extend(all.flatten().filter(|d| d.file_name().to_string_lossy().starts_with(&format!("{PACKAGE}@"))).map(|d| d.path()));
-        }
-    }
+    let Some((places, _)) = package(root) else {
+        return Some("The csunitymcp package is not installed in this Unity project, so Unity was not opened. The README of csunitymcp tells how to add it.".into());
+    };
     // Not downloaded yet: Unity fetches it while opening.
     if places.is_empty() || places.iter().any(|p| p.join(needs).is_file()) {
         return None;
     }
     Some("The csunitymcp package in this Unity project is too old for this, so Unity was not opened. Open the project and update it in Window > CSUnityMCP.".into())
+}
+
+/// Whether the project's add-on surely works without a window. An older one would never
+/// answer there, and nobody could see why.
+fn knows_windowless(root: &Path) -> bool {
+    match package(root) {
+        Some((_, Some(version))) => version >= (0, 9, 0) && unusable(root, "Editor/Headless.cs").is_none(),
+        Some((places, None)) => places.iter().any(|p| p.join("Editor/Headless.cs").is_file()),
+        None => false,
+    }
+}
+
+/// Does `work` and adds what a Unity that had to close with unsaved work left behind, also
+/// when the work fails, is cancelled, or finds the project open already. It is told once.
+pub fn telling(root: &Path, work: impl FnOnce() -> Result<String, String>) -> Result<String, String> {
+    let result = work();
+    let notice = Bridge::new(root).dir.join("unsaved.txt");
+    let Ok(left) = std::fs::read_to_string(&notice) else { return result };
+    let _ = std::fs::remove_file(&notice);
+    let add = |r: String| format!("TELL THE USER: a Unity that csunitymcp had opened left something that is not in the project. {}\n{r}", left.trim_end());
+    result.map(add).map_err(add)
 }
 
 const WINDOWLESS_ENDS: &str = "It closes by itself when it has not been used for 2 minutes, or with play_mode close_unity. Until then the user cannot open the project.";
@@ -442,7 +476,7 @@ fn ended(root: &Path) -> Result<bool, String> {
 /// Whether this project has an add-on that works without a window. The user can
 /// switch that off for projects that need one.
 pub fn can_hide(root: &Path) -> bool {
-    std::env::var_os("CSUNITYMCP_WINDOW").is_none_or(|v| v.is_empty() || v == "0") && unusable(root, "Editor/Headless.cs").is_none()
+    std::env::var_os("CSUNITYMCP_WINDOW").is_none_or(|v| v.is_empty() || v == "0") && knows_windowless(root)
 }
 
 /// Whether a Unity has to be opened first: there is none, or only ours that cannot draw.
@@ -457,7 +491,8 @@ pub fn opened(job: &Job, root: &Path, editor: &Path, needs: &str, graphics: bool
     }
     if unity::state(root)? != State::Closed {
         job.note("closing the Unity that cannot draw");
-        ask(root, json!({"op": "quit"}), SHORT, None).map_err(|e| format!("The Unity that is open runs without graphics, and cannot be replaced by one with graphics now: {e}"))?;
+        // With `again` it closes only if nothing is unsaved.
+        ask(root, json!({"op": "quit", "again": true}), SHORT, None).map_err(|e| format!("The Unity that is open runs without graphics, and cannot be replaced by one with graphics now: {e}"))?;
         if !ended(root)? {
             return Err("The Unity without graphics is closing, but has not ended yet. Try again.".into());
         }
@@ -470,12 +505,6 @@ pub fn opened(job: &Job, root: &Path, editor: &Path, needs: &str, graphics: bool
     } else {
         writeln!(out, "Unity was closed, so csunitymcp opened it minimised ({took:.0} s). It closes when this session ends, or with play_mode close_unity.")
     };
-    // Left by a windowless Unity that had to close with unsaved work.
-    let notice = Bridge::new(root).dir.join("unsaved.txt");
-    if let Ok(copies) = std::fs::read_to_string(&notice) {
-        let _ = writeln!(out, "TELL THE USER: an earlier Unity that csunitymcp had opened left something that is not in the project. {}", copies.trim_end());
-        let _ = std::fs::remove_file(&notice);
-    }
     Ok(true)
 }
 
@@ -781,6 +810,44 @@ pub fn console(root: &Path, w: Wanted) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_add_on_that_can_is_opened_without_a_window() {
+        let root = std::env::temp_dir().join(format!("csunitymcp-pinned-{}", std::process::id()));
+        let asks = |from: &str| {
+            std::fs::create_dir_all(root.join("Packages")).unwrap();
+            std::fs::write(root.join("Packages/manifest.json"), json!({"dependencies": {PACKAGE: from}}).to_string()).unwrap();
+        };
+        let git = "https://example.com/x.git?path=/unity/y";
+        // Nothing is downloaded yet, so only the version tells.
+        for (from, can) in [("#v0.8.0", false), ("#v0.9.0", true), ("#1.0.0", true), ("#main", false), ("#v0.9", false), ("", false)] {
+            asks(&format!("{git}{from}"));
+            assert_eq!(knows_windowless(&root), can, "{from}");
+            assert!(unusable(&root, "Editor/GameControl.cs").is_none(), "{from}");
+        }
+        let cached = root.join("Library/PackageCache").join(format!("{PACKAGE}@1234/Editor"));
+        std::fs::create_dir_all(&cached).unwrap();
+        asks(&format!("{git}#main"));
+        assert!(!knows_windowless(&root));
+        std::fs::write(cached.join("Headless.cs"), "").unwrap();
+        assert!(knows_windowless(&root));
+        // It is about to be replaced by an older one.
+        asks(&format!("{git}#v0.8.0"));
+        assert!(!knows_windowless(&root));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn what_was_left_is_told_once_and_also_after_a_failure() {
+        let root = std::env::temp_dir().join(format!("csunitymcp-telling-{}", std::process::id()));
+        let dir = Bridge::new(&root).dir;
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("unsaved.txt"), "Copies are in X.\n").unwrap();
+        let first = telling(&root, || Err("It failed.".into())).unwrap_err();
+        assert!(first.starts_with("TELL THE USER") && first.ends_with("Copies are in X.\nIt failed."));
+        assert_eq!(telling(&root, || Ok("Fine.".into())), Ok("Fine.".into()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn everything_in_a_folder_is_copied() {

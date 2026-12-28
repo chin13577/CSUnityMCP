@@ -24,7 +24,7 @@ namespace CSUnityMCP
         /// Neither the user nor csunitymcp works here: other windowless runs, and Unity's own import helpers.
         internal static readonly bool Unused;
 
-        /// Seconds that unsaved work waits for another session.
+        /// Seconds that unsaved work waits for someone to save it.
         static float Patience => float.TryParse(Argument("-csunitymcpPatience"), out var seconds) ? seconds : 600;
 
         static double nextTick;
@@ -81,7 +81,8 @@ namespace CSUnityMCP
             var limit = int.TryParse(Argument("-csunitymcpIdle"), out var seconds) ? seconds : 120;
             if (Idle < limit)
                 SessionState.SetBool(ClosingKey, false);
-            else if (CodeRunner.WorthWaiting().Count > 0)
+            // The session may still save it, but it must not keep the user out of the project for good.
+            else if (Idle < Patience && CodeRunner.WorthWaiting().Count > 0)
             {
                 SessionState.SetBool(ClosingKey, false);
                 // Looking through everything that is loaded takes a while in a large project.
@@ -93,7 +94,11 @@ namespace CSUnityMCP
                 if (Leftovers.Keep())
                     EditorApplication.Exit(0);
                 else
-                    nextTick += 60;
+                {
+                    // It takes requests again, and tries once more after the same time.
+                    SessionState.SetBool(ClosingKey, false);
+                    Used();
+                }
             }
             else
                 SayClosing();

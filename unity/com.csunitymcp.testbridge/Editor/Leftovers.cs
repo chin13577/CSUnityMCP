@@ -14,15 +14,32 @@ namespace CSUnityMCP
     {
         /// Read by csunitymcp, which tells the user when it opens Unity the next time.
         const string Notice = "unsaved.txt";
+        const string FolderKey = "CSUnityMCP.Unsaved";
+        const string ToldKey = "CSUnityMCP.ToldUnsaved";
 
-        /// False if something could not be copied. That is then still unsaved.
+        /// For a user who opens the project before csunitymcp does. The notice stays, because
+        /// the Console is easily missed.
+        internal static void Tell()
+        {
+            EditorApplication.update -= Tell;
+            var notice = Path.Combine(TestBridge.Folder, Notice);
+            if (SessionState.GetBool(ToldKey, false) || !File.Exists(notice))
+                return;
+            SessionState.SetBool(ToldKey, true);
+            Debug.LogWarning("CSUnityMCP: a Unity that it had opened left something that is not in this project. " + File.ReadAllText(notice).TrimEnd());
+        }
+
+        /// False if something could not be copied. Only that is then still unsaved.
         internal static bool Keep()
         {
-            var folder = Path.Combine(TestBridge.Folder, "..", "..", "unsaved", Path.GetFileName(TestBridge.Folder), DateTime.Now.ToString("yyyyMMdd-HHmmss"));
-            folder = Path.GetFullPath(folder);
+            // After a failure it is tried again and again, which must not fill the disk.
+            var folder = SessionState.GetString(FolderKey, "");
+            if (folder == "")
+                folder = Path.GetFullPath(Path.Combine(TestBridge.Folder, "..", "..", "unsaved", Path.GetFileName(TestBridge.Folder), DateTime.Now.ToString("yyyyMMdd-HHmmss")));
             var kept = new List<string>();
             var failed = new List<string>();
-            var refused = new List<string>();
+            var lost = new List<string>();
+            var values = new List<string>();
             // `copy` returns false if there is nothing to keep.
             void Try(string name, Func<bool> copy)
             {
@@ -41,20 +58,36 @@ namespace CSUnityMCP
             foreach (var name in CodeRunner.DirtyAssets())
             {
                 var path = CodeRunner.AssetOf(name, out var settings);
-                if (settings)
-                    Try(name, () => Borrow(path, ".meta", folder, () => AssetDatabase.WriteImportSettingsIfDirty(path)));
-                else
-                    Try(name, () => Borrow(path, "", folder, () =>
+                var all = settings ? new UnityEngine.Object[] { AssetImporter.GetAtPath(path) } : AssetDatabase.LoadAllAssetsAtPath(path);
+                var dirty = Array.FindAll(all, o => o != null && EditorUtility.IsDirty(o));
+                Try(name, () =>
+                {
+                    var changed = Borrow(path, settings ? ".meta" : "", folder, () =>
                     {
-                        foreach (var o in AssetDatabase.LoadAllAssetsAtPath(path))
-                            if (o != null && EditorUtility.IsDirty(o))
-                            {
+                        if (settings)
+                            AssetDatabase.WriteImportSettingsIfDirty(path);
+                        else
+                            foreach (var o in dirty)
                                 AssetDatabase.SaveAssetIfDirty(o);
-                                // Waiting would not help: nobody else could save it either.
-                                if (EditorUtility.IsDirty(o) && !refused.Contains(name))
-                                    refused.Add(name);
-                            }
-                    }));
+                    });
+                    // Something in the project can keep Unity from saving it, such as version control.
+                    // Waiting would not help: nobody else could save it either.
+                    foreach (var o in Array.FindAll(dirty, EditorUtility.IsDirty))
+                    {
+                        AssetDatabase.TryGetGUIDAndLocalFileIdentifier(o, out _, out long id);
+                        var file = $"{path}.{o.GetType().Name}.{id}.json";
+                        try
+                        {
+                            File.WriteAllText(Place(folder, file), EditorJsonUtility.ToJson(o, true));
+                            values.Add(file);
+                        }
+                        catch (Exception e)
+                        {
+                            lost.Add(name + " (" + e.Message + ")");
+                        }
+                    }
+                    return changed;
+                });
             }
             var stage = PrefabStageUtility.GetCurrentPrefabStage();
             if (stage != null && stage.scene.isDirty)
@@ -83,16 +116,29 @@ namespace CSUnityMCP
             }
 
             if (kept.Count > 0)
+                Note("Copies of unsaved work are in " + folder + ": " + string.Join(", ", kept));
+            if (values.Count > 0)
+                Note("Unity could not save some changed objects. Their values are in " + folder + " as JSON. EditorJsonUtility.FromJsonOverwrite puts them back, except import settings, which have to be set again: " + string.Join(", ", values));
+            if (lost.Count > 0)
+                Note("LOST: Unity could neither save nor copy unsaved changes in " + string.Join(", ", lost));
+            if (failed.Count == 0)
             {
-                var note = "Copies are in " + folder + " of: " + string.Join(", ", kept);
-                Debug.LogWarning("CSUnityMCP closes its Unity with unsaved work, which is not in the project. " + note);
-                File.AppendAllText(Path.Combine(TestBridge.Folder, Notice), note + "\n");
+                SessionState.EraseString(FolderKey);
+                return true;
             }
-            if (refused.Count > 0)
-                Debug.LogWarning("CSUnityMCP: Unity itself could not save these: " + string.Join(", ", refused));
-            if (failed.Count > 0)
-                Debug.LogError("CSUnityMCP leaves its Unity open, because it could not copy unsaved work: " + string.Join(", ", failed));
-            return failed.Count == 0;
+            // What could be copied is no longer unsaved here: Unity soon loads its file again.
+            SessionState.SetString(FolderKey, folder);
+            Debug.LogError("CSUnityMCP leaves its Unity open, because it could not copy unsaved work: " + string.Join(", ", failed));
+            return false;
+        }
+
+        /// Adds a line for csunitymcp to tell, unless an earlier try has left the same.
+        static void Note(string line)
+        {
+            var notice = Path.Combine(TestBridge.Folder, Notice);
+            Debug.LogWarning("CSUnityMCP: " + line);
+            if (!File.Exists(notice) || Array.IndexOf(File.ReadAllLines(notice), line) < 0)
+                File.AppendAllText(notice, line + "\n");
         }
 
         /// Unity can write an asset only to its own file. So it does, and then the file is
@@ -101,7 +147,7 @@ namespace CSUnityMCP
         static bool Borrow(string path, string ending, string folder, Action save)
         {
             var place = Place(folder, path + ending);
-            var before = place + ".before";
+            var (before, after) = (place + ".before", place + ".after");
             // A package can lie anywhere on the disk.
             path = FileUtil.GetPhysicalPath(path) + ending;
             // Some version control tools keep files read-only.
@@ -113,8 +159,8 @@ namespace CSUnityMCP
             {
                 File.SetAttributes(path, FileAttributes.Normal);
                 save();
-                File.Copy(path, place, true);
-                changed = !File.ReadAllBytes(place).AsSpan().SequenceEqual(File.ReadAllBytes(before));
+                File.Copy(path, after, true);
+                changed = !File.ReadAllBytes(after).AsSpan().SequenceEqual(File.ReadAllBytes(before));
             }
             finally
             {
@@ -134,9 +180,12 @@ namespace CSUnityMCP
                 }
             }
             File.Delete(before);
+            // An earlier try can have left a copy, which stays unless there is a newer one.
+            if (changed)
+                File.Copy(after, place, true);
+            File.Delete(after);
             if (!changed)
             {
-                File.Delete(place);
                 // Only folders that are empty go.
                 for (var dir = Path.GetDirectoryName(place); dir.Length >= folder.Length && Directory.GetFileSystemEntries(dir).Length == 0; dir = Path.GetDirectoryName(dir))
                     Directory.Delete(dir);

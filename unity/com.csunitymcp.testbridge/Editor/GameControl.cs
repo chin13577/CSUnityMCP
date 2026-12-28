@@ -560,14 +560,18 @@ namespace CSUnityMCP
             }
             if (Playing && Ours)
                 EditorApplication.ExitPlaymode();
-            else if (!Playing && !Busy && !TestBridge.Testing && (CodeRunner.WorthWaiting().Count == 0 ? Leftovers.Keep() : Headless.GivenUp()))
+            else if (!Playing && !Busy && !TestBridge.Testing && !TestBridge.Waiting())
             {
-                Headless.SayClosing();
-                EditorApplication.Exit(0);
+                var worth = CodeRunner.WorthWaiting().Count > 0;
+                if (worth ? Headless.GivenUp() : Leftovers.Keep())
+                {
+                    Headless.SayClosing();
+                    EditorApplication.Exit(0);
+                }
+                // Each look goes through everything that is loaded, and each try writes files.
+                else
+                    nextLook += worth ? 8 : 60;
             }
-            else if (!Playing && !Busy && !TestBridge.Testing)
-                // Each look goes through everything that is loaded.
-                nextLook += 8;
         }
 
         /// Whether a csunitymcp that uses this editor is still there.
@@ -630,7 +634,6 @@ namespace CSUnityMCP
 
         static void Quit()
         {
-            var unsaved = CodeRunner.WorthWaiting();
             if (Launcher() == 0 || Adopted)
                 Reply("refused", "The user is using this Unity window, so it was left open.");
             else if (Playing)
@@ -638,8 +641,11 @@ namespace CSUnityMCP
             // Another session can be using it too.
             else if (TestBridge.Testing || TestBridge.Waiting())
                 Reply("refused", "Unity is running tests or another request for csunitymcp, so it was left open. Try again when that is done.");
-            else if (unsaved.Count > 0)
-                Reply("refused", "Unity has unsaved work in " + CodeRunner.Listed(unsaved) + ", so it was left open.");
+            // Nobody can save it by hand without a window, so there copies have to do. When only
+            // another Unity is to take its place, nobody waits for the project.
+            else if ((!Headless.On || Current.again) && CodeRunner.WorthWaiting() is var unsaved && unsaved.Count > 0)
+                Reply("refused", "Unity has unsaved work in " + CodeRunner.Listed(unsaved) + ", so it was left open."
+                    + (Headless.On ? " Save it with run_csharp first. Or play_mode close_unity closes it and keeps copies outside the project." : ""));
             else if (!Leftovers.Keep())
                 Reply("refused", "Unity has unsaved work that could not be copied, so it was left open. console_log tells more.");
             else

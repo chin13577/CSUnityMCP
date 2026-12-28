@@ -29,7 +29,7 @@ Click **Check for updates** and then **Update to ...** in `Window > CSUnityMCP`,
 
 ### Uninstalling
 Remove `csunitymcp` from `.mcp.json`, remove the `com.csunitymcp.testbridge` line from `Packages/manifest.json`, and delete the folder `%LOCALAPPDATA%\csunitymcp`.
-(That folder also holds the `change_undo` history of all your projects.)
+(That folder also holds the `change_undo` history of all your projects, and in `unsaved` copies of work that was never saved. Look through those first.)
 
 ### Troubleshooting
 - Unity cannot load the package: run `git --version` in a terminal. If git is not found, install it, then restart Unity Hub and Unity.
@@ -143,12 +143,13 @@ Times are the median of 5 calls, without the time the AI needs to think. None of
 If the project is closed, `play_mode`, `run_csharp` and `run_tests` open Unity without a window. Several sessions on one project share it.
 - It starts without graphics to save memory. Everything works except `game_screenshot`, `game_video` and code or tests that draw. For those, `graphics=true` opens it with graphics, still without a window.
 - It keeps one helper process for importing instead of several, so importing many files takes longer. Your own settings are not changed.
-- It closes after 2 minutes without use, but never while a game, a test or code is running or a scene, a prefab or an asset that `run_csharp` changed is unsaved. Of assets that scripts of the project changed without saving, it keeps copies as described below. The environment variable `CSUNITYMCP_IDLE_SECONDS` sets another time. Until it has closed you cannot open the project yourself; `play_mode` with `close_unity` closes it at once.
-- If the session ends while something is unsaved in it, it waits 10 minutes for another session (`CSUNITYMCP_UNSAVED_SECONDS` sets another time). Then it puts copies in `%LOCALAPPDATA%\csunitymcp\unsaved`, leaves the project as it was, and closes. The next session tells where they are. If something cannot be copied, it stays open and tries again after the same time.
+- It closes after 2 minutes without use, but never while a game, a test or code is running. It waits longer while a scene, a prefab or an asset that `run_csharp` changed is unsaved, see below. Of assets that scripts of the project changed without saving, it only keeps copies. The environment variable `CSUNITYMCP_IDLE_SECONDS` sets another time. Until it has closed you cannot open the project yourself; `play_mode` with `close_unity` closes it at once and keeps copies of anything unsaved.
+- If something is unsaved in it, it waits 10 minutes without use for that to be saved, also after the session has ended (`CSUNITYMCP_UNSAVED_SECONDS` sets another time). Then it puts copies in `%LOCALAPPDATA%\csunitymcp\unsaved`, leaves the project as it was, and closes. The next use tells where they are, and so does Unity's Console if you open the project first. If something cannot be copied, it stays open and tries again later.
+- The copies stay until you delete them. Of an object that Unity cannot save, for instance because a version control add-on prevents it, the values are kept as JSON.
 - If it crashes, its scene backups are moved to the same folder before the project is opened again.
 - Each project has its own, so two projects can have one each until the unused one closes.
 - The game's screen is 1920x1080, or 1080x1920 for Android and iOS projects set to portrait. `sizes` of `game_screenshot` shows others.
-- `CSUNITYMCP_WINDOW=1` opens Unity minimised instead, as before. That also happens if the package in the project is too old. Such a Unity stays open if you have started using its window or it has unsaved work.
+- `CSUNITYMCP_WINDOW=1` opens Unity minimised instead, as before. That also happens if the package in the project is too old, or if it is not downloaded yet and its address names no version. Such a Unity stays open if you have started using its window or it has unsaved work.
 
 Memory with a nearly empty project in Unity 6000.5, including the helper process. A real game takes more:
 

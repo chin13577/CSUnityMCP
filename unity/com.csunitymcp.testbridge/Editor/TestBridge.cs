@@ -101,7 +101,11 @@ namespace CSUnityMCP
                 EditorApplication.quitting += () => File.Delete(mark);
             }
             else
+            {
                 File.Delete(mark);
+                // Not now, because nothing listens to the Console yet.
+                EditorApplication.update += Leftovers.Tell;
+            }
             ScriptableObject.CreateInstance<TestRunnerApi>().RegisterCallbacks(new Listener());
             EditorApplication.update += Tick;
         }
