@@ -149,7 +149,7 @@ namespace CSUnityMCP
             {
                 var kind = name.StartsWith(Settings) ? "import settings" : Path.GetExtension(name).ToLowerInvariant();
                 if (kind == "")
-                    kind = name.StartsWith("Assets/") ? "without extension" : "untitled scene";
+                    kind = name.StartsWith("Assets/") || name.StartsWith("Packages/") ? "without extension" : "untitled scene";
                 counts.TryGetValue(kind, out var n);
                 counts[kind] = n + 1;
             }
@@ -172,17 +172,34 @@ namespace CSUnityMCP
 
         static IEnumerable<(string name, UnityEngine.Object o)> Marked()
         {
+            var packages = new Dictionary<string, bool>();
             foreach (var o in Resources.FindObjectsOfTypeAll<UnityEngine.Object>())
                 if (EditorUtility.IsPersistent(o) && EditorUtility.IsDirty(o))
                 {
                     var path = AssetDatabase.GetAssetPath(o);
-                    if (!path.StartsWith("Assets/"))
+                    if (!path.StartsWith("Assets/") && !Editable(path, packages))
                         continue;
                     if (o is AssetImporter)
                         yield return (Settings + path, o);
                     else if (Savable(o, path))
                         yield return (path, o);
                 }
+        }
+
+        /// Whether a file belongs to a package that is kept as plain files and can be changed.
+        static bool Editable(string path, Dictionary<string, bool> known)
+        {
+            if (!path.StartsWith("Packages/"))
+                return false;
+            var end = path.IndexOf('/', "Packages/".Length);
+            var package = end < 0 ? path : path.Substring(0, end);
+            if (!known.TryGetValue(package, out var editable))
+            {
+                var source = UnityEditor.PackageManager.PackageInfo.FindForAssetPath(package)?.source;
+                editable = source == UnityEditor.PackageManager.PackageSource.Embedded || source == UnityEditor.PackageManager.PackageSource.Local;
+                known[package] = editable;
+            }
+            return editable;
         }
 
         /// Unity marks shaders as changed just from using them. It never writes

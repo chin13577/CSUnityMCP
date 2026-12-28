@@ -40,18 +40,26 @@ namespace CSUnityMCP
             {
                 var path = CodeRunner.AssetOf(name, out var settings);
                 if (settings)
-                    Try(name, () => Borrow(path + ".meta", folder, () => AssetDatabase.WriteImportSettingsIfDirty(path)));
+                    Try(name, () => Borrow(path, ".meta", folder, () =>
+                    {
+                        if (!AssetDatabase.WriteImportSettingsIfDirty(path))
+                            throw new IOException("Unity did not save it");
+                    }));
                 else
-                    Try(name, () => Borrow(path, folder, () =>
+                    Try(name, () => Borrow(path, "", folder, () =>
                     {
                         foreach (var o in AssetDatabase.LoadAllAssetsAtPath(path))
                             if (o != null && EditorUtility.IsDirty(o))
+                            {
                                 AssetDatabase.SaveAssetIfDirty(o);
+                                if (EditorUtility.IsDirty(o))
+                                    throw new IOException("Unity did not save it");
+                            }
                     }));
             }
             var stage = PrefabStageUtility.GetCurrentPrefabStage();
             if (stage != null && stage.scene.isDirty)
-                Try(stage.assetPath, () => Borrow(stage.assetPath, folder, () =>
+                Try(stage.assetPath, () => Borrow(stage.assetPath, "", folder, () =>
                 {
                     PrefabUtility.SaveAsPrefabAsset(stage.prefabContentsRoot, stage.assetPath, out var done);
                     if (!done)
@@ -87,13 +95,19 @@ namespace CSUnityMCP
 
         /// Unity can write an asset only to its own file. So it does, and then the file is
         /// put back as it was. Until then the original lies beside the copy.
-        static void Borrow(string path, string folder, Action save)
+        static void Borrow(string path, string ending, string folder, Action save)
         {
-            var place = Place(folder, path);
+            var place = Place(folder, path + ending);
             var before = place + ".before";
+            // A package can lie anywhere on the disk.
+            path = FileUtil.GetPhysicalPath(path) + ending;
+            // Some version control tools keep files read-only.
+            var attributes = File.GetAttributes(path);
             File.Copy(path, before, true);
+            File.SetAttributes(before, FileAttributes.Normal);
             try
             {
+                File.SetAttributes(path, FileAttributes.Normal);
                 save();
                 File.Copy(path, place, true);
             }
@@ -104,6 +118,7 @@ namespace CSUnityMCP
                     try
                     {
                         File.Copy(before, path, true);
+                        File.SetAttributes(path, attributes);
                         break;
                     }
                     // Other programs, such as virus scanners, hold new files briefly.

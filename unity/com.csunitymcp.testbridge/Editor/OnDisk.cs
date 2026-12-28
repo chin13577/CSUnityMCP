@@ -24,7 +24,7 @@ namespace CSUnityMCP
         {
             try
             {
-                var file = new FileInfo(Path.GetFullPath(Path.Combine(Application.dataPath, "..", path)));
+                var file = new FileInfo(Path.GetFullPath(Path.Combine(Application.dataPath, "..", FileUtil.GetPhysicalPath(path))));
                 if (!path.EndsWith(".asset", StringComparison.OrdinalIgnoreCase) || !file.Exists || file.Length > Largest)
                     return false;
                 var here = AssetDatabase.LoadAllAssetsAtPath(path);

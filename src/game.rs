@@ -400,6 +400,33 @@ fn heartbeat(root: &Path) -> Option<unity::Heartbeat> {
     Bridge::new(root).heartbeat(pid).map(|(h, _)| h)
 }
 
+/// Moves the scene backups of a Unity that crashed out of the project, where it would ask
+/// about them. They are kept, because they could still be the user's.
+fn set_aside(root: &Path, backups: &Path, notice: &Path) -> std::io::Result<()> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let folder = unity::data_dir().join("unsaved").join(unity::project_key(root)).join(format!("crash-{now}"));
+    copy_all(backups, &folder)?;
+    let mut old = std::fs::read_to_string(notice).unwrap_or_default();
+    let _ = writeln!(old, "Unity crashed. The scene backups it left are in {}. A copy with the ending .unity instead of .backup can be opened as a scene.", folder.display());
+    std::fs::write(notice, old)?;
+    std::fs::remove_dir_all(backups)
+}
+
+/// Copies, because the project can be on another drive.
+fn copy_all(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_all(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
 /// Waits for a Unity that was told to close. False if that takes too long.
 fn ended(root: &Path) -> Result<bool, String> {
     let begun = Instant::now();
@@ -446,7 +473,7 @@ pub fn opened(job: &Job, root: &Path, editor: &Path, needs: &str, graphics: bool
     // Left by a windowless Unity that had to close with unsaved work.
     let notice = Bridge::new(root).dir.join("unsaved.txt");
     if let Ok(copies) = std::fs::read_to_string(&notice) {
-        let _ = writeln!(out, "TELL THE USER: the last windowless Unity closed with unsaved work after its session had ended. It is not in the project. {}", copies.trim_end());
+        let _ = writeln!(out, "TELL THE USER: an earlier windowless Unity left something that is not in the project. {}", copies.trim_end());
         let _ = std::fs::remove_file(&notice);
     }
     Ok(true)
@@ -460,8 +487,8 @@ fn open(job: &Job, root: &Path, editor: &Path, needs: &str, hidden: bool, graphi
     }
     let (backups, bridge) = (root.join("Temp/__Backupscenes"), Bridge::new(root));
     // The add-on leaves this mark while nobody but csunitymcp has the project open.
-    if hidden && bridge.dir.join("windowless").exists() {
-        let _ = std::fs::remove_dir_all(&backups);
+    if hidden && holds_files(&backups) && bridge.dir.join("windowless").exists() {
+        set_aside(root, &backups, &bridge.dir.join("unsaved.txt")).map_err(|e| format!("Unity did not close properly last time, and the scene backups it left in {} could not be moved: {e}. It was not opened.", backups.display()))?;
     }
     if holds_files(&backups) {
         return Err("Unity did not close properly last time and still has scene backups for this project. It was not opened, because it would wait for an answer about them. Open it yourself and choose whether to recover the scenes.".into());
@@ -754,6 +781,18 @@ pub fn console(root: &Path, w: Wanted) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn everything_in_a_folder_is_copied() {
+        let dir = std::env::temp_dir().join(format!("csunitymcp-copy-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("from/deep")).unwrap();
+        std::fs::write(dir.join("from/0.backup"), "a").unwrap();
+        std::fs::write(dir.join("from/deep/1.backup"), "b").unwrap();
+        copy_all(&dir.join("from"), &dir.join("to/new")).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("to/new/0.backup")).unwrap(), "a");
+        assert_eq!(std::fs::read_to_string(dir.join("to/new/deep/1.backup")).unwrap(), "b");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn repeated_messages_are_counted_and_placed() {
