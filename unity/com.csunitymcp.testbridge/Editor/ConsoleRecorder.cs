@@ -35,7 +35,7 @@ namespace CSUnityMCP
 
         static ConsoleRecorder()
         {
-            if (Application.isBatchMode)
+            if (Headless.Unused)
                 return;
             if (!SessionState.GetBool(OldKey, false))
             {
@@ -110,6 +110,8 @@ namespace CSUnityMCP
         /// Can run on any thread.
         static void Add(string message, string stack, string type)
         {
+            if (Headless.Expected(message))
+                return;
             message = Cut(message, 4000);
             stack = Cut(stack, 3000);
             lock (Waiting)

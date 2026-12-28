@@ -29,6 +29,12 @@ namespace CSUnityMCP
             public bool canPickClasses = true;
             public bool canRecord = true;
             public bool canFilm = true;
+            /// It has no window, and csunitymcp opened it.
+            public bool windowless;
+            /// It can draw. Without that it takes much less memory.
+            public bool graphics;
+            /// It ends within a moment and takes no more requests.
+            public bool closing;
         }
 
         [Serializable] class Swap
@@ -79,13 +85,23 @@ namespace CSUnityMCP
 
         static TestBridge()
         {
-            if (Application.isBatchMode)
+            if (Headless.Unused)
                 return;
             var root = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
             Folder = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "csunitymcp", "bridge", Key(root));
             Directory.CreateDirectory(Folder);
+            // Tells csunitymcp whose scene backups are left if this Unity crashes.
+            var mark = Path.Combine(Folder, "windowless");
+            if (Headless.On)
+            {
+                File.WriteAllText(mark, "");
+                // After a clean end there is nothing left to clear, and the next backups may be the user's.
+                EditorApplication.quitting += () => File.Delete(mark);
+            }
+            else
+                File.Delete(mark);
             ScriptableObject.CreateInstance<TestRunnerApi>().RegisterCallbacks(new Listener());
             EditorApplication.update += Tick;
         }
@@ -144,7 +160,10 @@ namespace CSUnityMCP
 
         static bool Busy => EditorApplication.isCompiling || EditorApplication.isUpdating;
 
-        static void Beat()
+        /// Whether a request is there that was not picked up yet.
+        internal static bool Waiting() => File.Exists(Path.Combine(Folder, "ask.json")) || File.Exists(Path.Combine(Folder, "swap.json")) || File.Exists(Path.Combine(Folder, "request.json"));
+
+        internal static void Beat()
         {
             Write("editor.json", new Heartbeat
             {
@@ -153,6 +172,9 @@ namespace CSUnityMCP
                 playing = EditorApplication.isPlayingOrWillChangePlaymode,
                 compiling = Busy,
                 unsaved = Unsaved(),
+                windowless = Headless.On,
+                graphics = Headless.Graphics,
+                closing = Headless.Closing,
             });
         }
 
@@ -184,6 +206,7 @@ namespace CSUnityMCP
             File.Move(incoming, taken);
             var swap = JsonUtility.FromJson<Swap>(File.ReadAllText(taken));
             File.Delete(taken);
+            Headless.Used();
             var written = false;
             string problem;
             try
@@ -305,6 +328,7 @@ namespace CSUnityMCP
                 SessionState.SetInt(FinishedKey, 0);
                 SessionState.SetBool(StoppingKey, false);
                 idleSince = -1;
+                Headless.Used();
                 if (Refuse())
                     return;
                 Stage = "refresh";
@@ -329,6 +353,8 @@ namespace CSUnityMCP
                 if (Refuse())
                     return;
                 Stage = "run";
+                if (Current.playMode)
+                    Headless.ShowGame();
                 var request = Current;
                 var filter = new Filter { testMode = request.playMode ? TestMode.PlayMode : TestMode.EditMode };
                 if (request.tests != null && request.tests.Length > 0)

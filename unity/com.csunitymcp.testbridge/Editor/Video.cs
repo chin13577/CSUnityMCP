@@ -83,7 +83,7 @@ namespace CSUnityMCP
 
         static Video()
         {
-            if (Application.isBatchMode)
+            if (Headless.Unused)
                 return;
             AssemblyReloadEvents.beforeAssemblyReload += Drop;
             EditorApplication.quitting += Drop;

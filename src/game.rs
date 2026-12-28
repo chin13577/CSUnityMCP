@@ -114,6 +114,10 @@ fn request(root: &Path, mut body: Value, finish: Duration, stop: &dyn Fn() -> bo
     // An older add-on would take pictures by real time without a word.
     let steps = body["op"] == "record" || body["fps"].as_u64().is_some_and(|f| f > 0);
     let video = body["video"] == true;
+    if !beat.graphics && (video || ["shot", "sizes", "film"].iter().any(|o| body["op"] == *o)) {
+        let first = if beat.playing { "play_mode stop, then start" } else { "play_mode start" };
+        return Err(format!("This Unity runs without graphics to save memory, so there is no picture. {first} with graphics=true plays the game in one that can draw, still without a window.").into());
+    }
     if !beat.can_play || code && !beat.can_run_code || steps && !beat.can_record || video && !beat.can_film {
         return Err("The csunitymcp package in this Unity project is too old for this. Update it in Window > CSUnityMCP.".to_string().into());
     }
@@ -134,21 +138,11 @@ fn request(root: &Path, mut body: Value, finish: Duration, stop: &dyn Fn() -> bo
 const SHORT: Duration = Duration::from_secs(40);
 
 impl Game {
-    /// Opens Unity if the project is closed. False: cancelled meanwhile.
-    pub fn opened(&self, job: &Job, root: &Path, editor: &Path, needs: &str, out: &mut String) -> Result<bool, String> {
-        if unity::state(root)? != State::Closed {
-            return Ok(true);
-        }
-        let Some(took) = open(job, root, editor, needs)? else { return Ok(false) };
-        let _ = writeln!(out, "Unity was closed, so csunitymcp opened it minimised ({:.0} s). It closes when this session ends, or with play_mode close_unity.", took.as_secs_f64());
-        Ok(true)
-    }
-
-    pub fn start(&self, job: &Job, root: &Path, editor: Option<PathBuf>, scene: Option<String>) -> Result<String, String> {
+    pub fn start(&self, job: &Job, root: &Path, editor: Option<PathBuf>, scene: Option<String>, graphics: bool) -> Result<String, String> {
         let before = files(root);
         let mut out = String::new();
         let editor = editor.ok_or("The Unity version this project uses is not installed in Unity Hub. Set CSUNITYMCP_EDITOR to its Unity.exe.");
-        if unity::state(root)? == State::Closed && !self.opened(job, root, &editor?, "Editor/GameControl.cs", &mut out)? {
+        if missing(root, graphics)? && !opened(job, root, &editor?, "Editor/GameControl.cs", graphics, &mut out)? {
             return Ok("Cancelled. The Unity that was being opened was closed again.".into());
         }
         job.note("starting the game");
@@ -174,21 +168,17 @@ impl Game {
             out.push_str(&changes(&before, &files(root)).unwrap_or("Project files: none changed since the game was started\n".into()));
         }
         if a.launched {
-            out.push_str("Unity is still open, minimised. It closes when this session ends, or with play_mode close_unity.\n");
+            let windowless = heartbeat(root).is_some_and(|h| h.windowless);
+            out.push_str(if windowless { "Unity is still open, without a window. " } else { "Unity is still open, minimised. " });
+            out.push_str(if windowless { WINDOWLESS_ENDS } else { "It closes when this session ends, or with play_mode close_unity." });
+            out.push('\n');
         }
         Ok(out)
     }
 
     pub fn close(&self, root: &Path) -> Result<String, String> {
         ask(root, json!({"op": "quit"}), SHORT, None)?;
-        let begun = Instant::now();
-        while begun.elapsed() < Duration::from_secs(40) {
-            if unity::state(root)? == State::Closed {
-                return Ok("The Unity that csunitymcp had opened is closed.".into());
-            }
-            std::thread::sleep(Duration::from_millis(300));
-        }
-        Ok("Unity is closing, but has not ended yet.".into())
+        Ok(if ended(root)? { "The Unity that csunitymcp had opened is closed." } else { "Unity is closing, but has not ended yet." }.into())
     }
 }
 
@@ -402,12 +392,105 @@ fn unusable(root: &Path, needs: &str) -> Option<String> {
     Some("The csunitymcp package in this Unity project is too old for this, so Unity was not opened. Open the project and update it in Window > CSUnityMCP.".into())
 }
 
-/// Opens the project in a minimised Unity that ends with this server.
-fn open(job: &Job, root: &Path, editor: &Path, needs: &str) -> Result<Option<Duration>, String> {
+const WINDOWLESS_ENDS: &str = "It closes by itself when it has not been used for 2 minutes, or with play_mode close_unity. Until then the user cannot open the project.";
+
+/// The last sign of life of the Unity that has this project open.
+fn heartbeat(root: &Path) -> Option<unity::Heartbeat> {
+    let Ok(State::Open(pid)) = unity::state(root) else { return None };
+    Bridge::new(root).heartbeat(pid).map(|(h, _)| h)
+}
+
+/// Moves the scene backups of a Unity that crashed out of the project, where it would ask
+/// about them. They are kept, because they could still be the user's.
+fn set_aside(root: &Path, backups: &Path, notice: &Path) -> std::io::Result<()> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let folder = unity::data_dir().join("unsaved").join(unity::project_key(root)).join(format!("crash-{now}"));
+    copy_all(backups, &folder)?;
+    let mut old = std::fs::read_to_string(notice).unwrap_or_default();
+    let _ = writeln!(old, "Unity crashed. The scene backups it left are in {}. A copy with the ending .unity instead of .backup can be opened as a scene.", folder.display());
+    std::fs::write(notice, old)?;
+    std::fs::remove_dir_all(backups)
+}
+
+/// Copies, because the project can be on another drive.
+fn copy_all(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_all(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Waits for a Unity that was told to close. False if that takes too long.
+fn ended(root: &Path) -> Result<bool, String> {
+    let begun = Instant::now();
+    while begun.elapsed() < Duration::from_secs(40) {
+        if unity::state(root)? == State::Closed {
+            return Ok(true);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    Ok(false)
+}
+
+/// Whether this project has an add-on that works without a window. The user can
+/// switch that off for projects that need one.
+pub fn can_hide(root: &Path) -> bool {
+    std::env::var_os("CSUNITYMCP_WINDOW").is_none_or(|v| v.is_empty() || v == "0") && unusable(root, "Editor/Headless.cs").is_none()
+}
+
+/// Whether a Unity has to be opened first: there is none, or only ours that cannot draw.
+pub fn missing(root: &Path, graphics: bool) -> Result<bool, String> {
+    Ok(unity::state(root)? == State::Closed || graphics && heartbeat(root).is_some_and(|h| h.windowless && !h.graphics))
+}
+
+/// Opens Unity if there is none that will do. False: cancelled meanwhile.
+pub fn opened(job: &Job, root: &Path, editor: &Path, needs: &str, graphics: bool, out: &mut String) -> Result<bool, String> {
+    if !missing(root, graphics)? {
+        return Ok(true);
+    }
+    if unity::state(root)? != State::Closed {
+        job.note("closing the Unity that cannot draw");
+        ask(root, json!({"op": "quit"}), SHORT, None).map_err(|e| format!("The Unity that is open runs without graphics, and cannot be replaced by one with graphics now: {e}"))?;
+        if !ended(root)? {
+            return Err("The Unity without graphics is closing, but has not ended yet. Try again.".into());
+        }
+    }
+    let hidden = can_hide(root);
+    let Some(took) = open(job, root, editor, needs, hidden, graphics)? else { return Ok(false) };
+    let took = took.as_secs_f64();
+    let _ = if hidden {
+        writeln!(out, "Unity was closed, so csunitymcp opened it without a window{} ({took:.0} s). {WINDOWLESS_ENDS}", if graphics { "" } else { " and without graphics" })
+    } else {
+        writeln!(out, "Unity was closed, so csunitymcp opened it minimised ({took:.0} s). It closes when this session ends, or with play_mode close_unity.")
+    };
+    // Left by a windowless Unity that had to close with unsaved work.
+    let notice = Bridge::new(root).dir.join("unsaved.txt");
+    if let Ok(copies) = std::fs::read_to_string(&notice) {
+        let _ = writeln!(out, "TELL THE USER: an earlier Unity that csunitymcp had opened left something that is not in the project. {}", copies.trim_end());
+        let _ = std::fs::remove_file(&notice);
+    }
+    Ok(true)
+}
+
+/// Opens the project in a Unity that ends with this server: without a window if
+/// `hidden`, otherwise minimised.
+fn open(job: &Job, root: &Path, editor: &Path, needs: &str, hidden: bool, graphics: bool) -> Result<Option<Duration>, String> {
     if let Some(why) = unusable(root, needs) {
         return Err(why);
     }
-    if holds_files(&root.join("Temp/__Backupscenes")) {
+    let (backups, bridge) = (root.join("Temp/__Backupscenes"), Bridge::new(root));
+    // The add-on leaves this mark while nobody but csunitymcp has the project open.
+    if hidden && holds_files(&backups) && bridge.dir.join("windowless").exists() {
+        set_aside(root, &backups, &bridge.dir.join("unsaved.txt")).map_err(|e| format!("Unity did not close properly last time, and the scene backups it left in {} could not be moved: {e}. It was not opened.", backups.display()))?;
+    }
+    if holds_files(&backups) {
         return Err("Unity did not close properly last time and still has scene backups for this project. It was not opened, because it would wait for an answer about them. Open it yourself and choose whether to recover the scenes.".into());
     }
     let dir = unity::data_dir().join("editor").join(unity::project_key(root));
@@ -415,7 +498,21 @@ fn open(job: &Job, root: &Path, editor: &Path, needs: &str) -> Result<Option<Dur
     let log = dir.join("Editor.log");
     let begun = Instant::now();
     let mut cmd = Command::new(editor);
-    cmd.arg("-projectPath").arg(root).arg("-logFile").arg(&log).arg("-csunitymcpServer").arg(std::process::id().to_string());
+    cmd.arg("-projectPath").arg(root).arg("-logFile").arg(&log).arg(unity::SERVER).arg(std::process::id().to_string());
+    if hidden {
+        // Unity starts several helpers for importing, and each takes as much memory as a
+        // small editor. One is the fewest it accepts; this leaves the user's settings alone.
+        cmd.arg("-batchmode").args(["-desiredWorkerCount", "1"]);
+        if !graphics {
+            cmd.arg("-nographics");
+        }
+        if let Some(idle) = std::env::var("CSUNITYMCP_IDLE_SECONDS").ok().filter(|s| s.parse::<u32>().is_ok()) {
+            cmd.arg("-csunitymcpIdle").arg(idle);
+        }
+        if let Some(patience) = std::env::var("CSUNITYMCP_UNSAVED_SECONDS").ok().filter(|s| s.parse::<u32>().is_ok()) {
+            cmd.arg("-csunitymcpPatience").arg(patience);
+        }
+    }
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -423,17 +520,22 @@ fn open(job: &Job, root: &Path, editor: &Path, needs: &str) -> Result<Option<Dur
         .spawn()
         .map_err(|e| format!("cannot start {}: {e}", editor.display()))?;
     let pid = child.id();
-    let bridge = Bridge::new(root);
     let mut windows = vec![];
     loop {
         // Often, because Unity's loading screen takes the keyboard from whatever
         // the user is typing in until it is hidden.
         for _ in 0..8 {
             std::thread::sleep(Duration::from_millis(25));
-            minimise(pid, &mut windows);
+            if !hidden {
+                minimise(pid, &mut windows);
+            }
         }
         job.note(format!("opening the project in Unity, {:.0} s so far", begun.elapsed().as_secs_f64()));
         if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
+            let errors = crate::jobs::errors_in(&log, root);
+            if !errors.is_empty() {
+                return Err(format!("Unity could not be opened: the project does not compile.\n{}", errors.join("\n")));
+            }
             return Err(format!("Unity ended while opening the project ({s}). Its log: {}", log.display()));
         }
         if bridge.heartbeat(pid).is_some_and(|(h, age)| !h.compiling && age < Duration::from_secs(2)) {
@@ -446,6 +548,12 @@ fn open(job: &Job, root: &Path, editor: &Path, needs: &str) -> Result<Option<Dur
             return Ok(None);
         }
         if begun.elapsed() > Duration::from_secs(1200) {
+            if hidden {
+                // Nobody could see or close it.
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Unity without a window has been opening the project for 20 minutes without the csunitymcp add-on answering, so it was stopped. Its log: {}", log.display()));
+            }
             return Err(format!("Unity has been opening the project for 20 minutes without the csunitymcp add-on answering. It may show a dialog, for instance about compile errors, or the package is not installed. It was left open. Its log: {}", log.display()));
         }
     }
@@ -673,6 +781,18 @@ pub fn console(root: &Path, w: Wanted) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn everything_in_a_folder_is_copied() {
+        let dir = std::env::temp_dir().join(format!("csunitymcp-copy-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("from/deep")).unwrap();
+        std::fs::write(dir.join("from/0.backup"), "a").unwrap();
+        std::fs::write(dir.join("from/deep/1.backup"), "b").unwrap();
+        copy_all(&dir.join("from"), &dir.join("to/new")).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("to/new/0.backup")).unwrap(), "a");
+        assert_eq!(std::fs::read_to_string(dir.join("to/new/deep/1.backup")).unwrap(), "b");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn repeated_messages_are_counted_and_placed() {

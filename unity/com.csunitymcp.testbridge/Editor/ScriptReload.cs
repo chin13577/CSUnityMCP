@@ -28,7 +28,7 @@ namespace CSUnityMCP
 
         static ScriptReload()
         {
-            if (Application.isBatchMode)
+            if (Headless.Unused)
                 return;
             CompilationPipeline.compilationStarted += _ => SessionState.EraseString(ErrorsKey);
             CompilationPipeline.assemblyCompilationFinished += Compiled;

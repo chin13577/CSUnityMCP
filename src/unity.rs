@@ -18,42 +18,74 @@ fn normal(p: &str) -> String {
     p.replace('\\', "/").trim_end_matches('/').to_lowercase()
 }
 
-/// Judges by running processes. The lock file in Temp is ignored because it
-/// survives a crash.
-pub fn state(root: &Path) -> Result<State, String> {
+/// A main Unity process, not one of its helpers.
+struct Editor {
+    pid: u32,
+    /// As given when it was started; Unity Hub gives it always.
+    project: Option<String>,
+    windowless: bool,
+    /// Opened by a csunitymcp, so its add-on answers also without a window.
+    ours: bool,
+}
+
+fn editors() -> Result<Vec<Editor>, String> {
     let mut sys = System::new().map_err(|e| format!("cannot list processes: {e}"))?;
     sys.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
         ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
     );
+    let unity = sys.processes().iter().filter(|(_, p)| p.name().eq_ignore_ascii_case("Unity.exe"));
+    Ok(unity.filter_map(|(pid, p)| editor(pid.as_u32(), &p.cmd().iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>())).collect())
+}
+
+fn editor(pid: u32, args: &[String]) -> Option<Editor> {
+    if args.iter().any(|a| a.starts_with("AssetImportWorker")) {
+        return None; // helper of an editor that is listed on its own
+    }
+    let at = |f: &str| args.iter().position(|a| a.eq_ignore_ascii_case(f));
+    let project = at("-projectPath").and_then(|i| args.get(i + 1)).cloned();
+    Some(Editor { pid, project, windowless: at("-batchMode").is_some(), ours: at(SERVER).is_some() })
+}
+
+/// Tells the add-on which csunitymcp opened its Unity.
+pub const SERVER: &str = "-csunitymcpServer";
+
+/// Judges by running processes. The lock file in Temp is ignored because it
+/// survives a crash.
+pub fn state(root: &Path) -> Result<State, String> {
+    let begun = Instant::now();
+    loop {
+        let now = look(root)?;
+        // One that is about to close takes no more requests; soon it is gone.
+        match now {
+            State::Open(pid) if begun.elapsed() < Duration::from_secs(30) && Bridge::new(root).heartbeat(pid).is_some_and(|(h, _)| h.closing) => {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            _ => return Ok(now),
+        }
+    }
+}
+
+fn look(root: &Path) -> Result<State, String> {
     let instance = std::fs::read(root.join("Library/EditorInstance.json"))
         .ok()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         .and_then(|v| v.get("process_id")?.as_u64());
     let mine = normal(&root.to_string_lossy());
     let mut batch = None;
-    for (pid, p) in sys.processes() {
-        if !p.name().eq_ignore_ascii_case("Unity.exe") {
-            continue;
-        }
-        let args: Vec<String> = p.cmd().iter().map(|a| a.to_string_lossy().into_owned()).collect();
-        let has = |f: &str| args.iter().any(|a| a.eq_ignore_ascii_case(f));
-        let project = args.iter().position(|a| a.eq_ignore_ascii_case("-projectPath")).and_then(|i| args.get(i + 1));
-        let ours = match project {
+    for e in editors()? {
+        let here = match &e.project {
             Some(p) => normal(p) == mine,
-            None => instance == Some(pid.as_u32() as u64),
+            None => instance == Some(e.pid as u64),
         };
-        if !ours {
+        if !here {
             continue;
         }
-        if args.iter().any(|a| a.starts_with("AssetImportWorker")) {
-            continue; // helper of an editor that is listed on its own
-        }
-        if has("-batchMode") {
-            batch = Some(pid.as_u32());
+        if e.windowless && !e.ours {
+            batch = Some(e.pid);
         } else {
-            return Ok(State::Open(pid.as_u32()));
+            return Ok(State::Open(e.pid));
         }
     }
     Ok(batch.map_or(State::Closed, State::Batch))
@@ -81,6 +113,10 @@ pub fn project_key(root: &Path) -> String {
         .collect()
 }
 
+fn yes() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Heartbeat {
@@ -102,6 +138,15 @@ pub struct Heartbeat {
     pub can_record: bool,
     #[serde(default)]
     pub can_film: bool,
+    /// It has no window, and a csunitymcp opened it.
+    #[serde(default)]
+    pub windowless: bool,
+    /// It can draw. Older add-ons do not tell, and always can.
+    #[serde(default = "yes")]
+    pub graphics: bool,
+    /// It ends within a moment.
+    #[serde(default)]
+    pub closing: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -320,6 +365,15 @@ mod tests {
     fn key_ignores_case_and_slashes() {
         assert_eq!(project_key(Path::new("C:\\Works\\My Game\\")), project_key(Path::new("c:/works/my game")));
         assert_eq!(project_key(Path::new("C:/a-b")), "c__a_b");
+    }
+
+    #[test]
+    fn kinds_of_unity_are_told_apart() {
+        let kind = |line: &str| editor(1, &line.split(' ').map(String::from).collect::<Vec<_>>()).map(|e| (e.project.unwrap_or_default(), e.windowless, e.ours));
+        assert_eq!(kind("Unity.exe -projectpath C:/g"), Some(("C:/g".into(), false, false)));
+        assert_eq!(kind("Unity.exe -batchmode -projectPath C:/g -runTests"), Some(("C:/g".into(), true, false)));
+        assert_eq!(kind("Unity.exe -projectPath C:/g -batchmode -nographics -csunitymcpServer 7"), Some(("C:/g".into(), true, true)));
+        assert_eq!(kind("Unity.exe -adb2 -batchMode -name AssetImportWorker0 -projectPath C:/g"), None);
     }
 
     #[test]

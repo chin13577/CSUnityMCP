@@ -10,7 +10,7 @@ You need Windows, Unity 6 (tested with 6000.5), [git](https://git-scm.com/downlo
 
 1. Add this line to `dependencies` in `Packages/manifest.json`, then switch to Unity and let it load the package:
    ```json
-   "com.csunitymcp.testbridge": "https://github.com/chin13577/CSUnityMCP.git?path=/unity/com.csunitymcp.testbridge#v0.8.0",
+   "com.csunitymcp.testbridge": "https://github.com/chin13577/CSUnityMCP.git?path=/unity/com.csunitymcp.testbridge#v0.9.0",
    ```
 2. In Unity, open `Window > CSUnityMCP` and click **Install server**.
 3. Click **Copy MCP settings for this project** and paste the result into `.mcp.json` in the project folder.
@@ -49,7 +49,7 @@ Remove `csunitymcp` from `.mcp.json`, remove the `com.csunitymcp.testbridge` lin
 | `change_preview` | Prepares a change to values in a prefab, scene, material or `.asset` and shows the lines that would change. Can also remove an override, so that the nested prefab's own value holds again (`drop_override`). Writes nothing |
 | `change_apply` | Writes a prepared change |
 | `change_undo` | Restores files changed by `change_apply` or `run_csharp` |
-| `play_mode` | Starts or stops the game. Opens Unity minimised if the project is closed |
+| `play_mode` | Starts or stops the game. Opens Unity without a window if the project is closed |
 | `game_screenshot` | Takes a picture of the Game view, including the UI. Also in several screen sizes at once (`sizes`), or as a series that shows an animation (`frames`), on one sheet. The series can follow the time of the game instead of real time (`fps`) |
 | `ui_action` | Lists what can be pressed and why other things cannot, clicks buttons, types into fields and scrolls lists. Measures the real size of UI objects, and tells why one cannot be seen and which stored value causes it |
 | `game_wait` | Waits until a button can be pressed, something is shown or gone, a text appears, or a scene is loaded. If that takes too long, it tells what stands in the way |
@@ -115,7 +115,7 @@ Times are the median of 5 calls, without the time the AI needs to think. None of
 - The game connects to the server and uses the account that the project is set up with. Use a test account.
 - It does not start while there is unsaved work. If a scene had no unsaved work and only loading changed scripts marked it as changed, it is loaded again from its file, and the result says so. This covers only script changes that this tool loads itself. It uses or stops a game that you started only if you clearly said so or agree when asked (`ask_user`). Permission to use it holds until that game ends. Stopping loses what is going on in it.
 - The game keeps running while Unity is in the background or minimised, and your mouse is not used.
-- A Unity editor that the server opened closes when the session ends, unless you have started using its window or it has unsaved work.
+- A Unity that the server opened closes when the session ends. See [Unity without a window](#unity-without-a-window).
 - Only things that receive uGUI events can be pressed. Dragging, holding, the keyboard and UI Toolkit are not supported yet.
 - Why a UI object cannot be seen: the first cause found is named, such as switched off, faded out, without size, cut off, outside the screen, not drawn by the camera, an empty text, or covered by a solid picture.
   The value behind it is shown with the file that holds it, and with a note if the running game has changed it. It does not notice when 3D objects or pictures with transparent parts cover something, or where a canvas ends up that is drawn into a texture or by several cameras.
@@ -138,6 +138,25 @@ Times are the median of 5 calls, without the time the AI needs to think. None of
 - What is filmed is set off as in `game_record`: with a click, or with code that can call `Record()` where the video is to begin.
 - Videos are in `%LOCALAPPDATA%\csunitymcp\recordings` as well.
 - ffmpeg is looked for in the `PATH`. For another place, set the environment variable `CSUNITYMCP_FFMPEG` to the path of `ffmpeg.exe`.
+
+## Unity without a window
+If the project is closed, `play_mode`, `run_csharp` and `run_tests` open Unity without a window. Several sessions on one project share it.
+- It starts without graphics to save memory. Everything works except `game_screenshot`, `game_video` and code or tests that draw. For those, `graphics=true` opens it with graphics, still without a window.
+- It keeps one helper process for importing instead of several, so importing many files takes longer. Your own settings are not changed.
+- It closes after 2 minutes without use, but never while a game, a test or code is running or a scene, a prefab or an asset that `run_csharp` changed is unsaved. Of assets that scripts of the project changed without saving, it keeps copies as described below. The environment variable `CSUNITYMCP_IDLE_SECONDS` sets another time. Until it has closed you cannot open the project yourself; `play_mode` with `close_unity` closes it at once.
+- If the session ends while something is unsaved in it, it waits 10 minutes for another session (`CSUNITYMCP_UNSAVED_SECONDS` sets another time). Then it puts copies in `%LOCALAPPDATA%\csunitymcp\unsaved`, leaves the project as it was, and closes. The next session tells where they are. If something cannot be copied, it stays open and tries again after the same time.
+- If it crashes, its scene backups are moved to the same folder before the project is opened again.
+- Each project has its own, so two projects can have one each until the unused one closes.
+- The game's screen is 1920x1080, or 1080x1920 for Android and iOS projects set to portrait. `sizes` of `game_screenshot` shows others.
+- `CSUNITYMCP_WINDOW=1` opens Unity minimised instead, as before. That also happens if the package in the project is too old. Such a Unity stays open if you have started using its window or it has unsaved work.
+
+Memory with a nearly empty project in Unity 6000.5, including the helper process. A real game takes more:
+
+| Unity | Memory |
+|---|---|
+| Minimised window | 4.1 GB |
+| Without a window, `graphics=true` | 2.3 GB |
+| Without a window or graphics | 1.2 GB |
 
 ## Running C# code
 - The code can do anything a program on your computer can do, also outside the project. **It is not sandboxed.**

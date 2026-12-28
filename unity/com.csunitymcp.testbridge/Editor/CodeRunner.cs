@@ -50,7 +50,7 @@ namespace CSUnityMCP
                 return mayUseGame || beside ? null : "The game is running and was left alone." + nothing + GameControl.HowToStop + hint;
             if (beside)
                 return null;
-            var unsaved = UsersWork();
+            var unsaved = InTheWay();
             return unsaved.Count == 0 ? null
                 : "Unity has unsaved work in " + unsaved.Count + (unsaved.Count == 1 ? " file" : " files") + Kinds(unsaved) + "." + nothing
                     + " Nothing was saved or discarded." + hint + "\nMarked as changed; scripts that run in the editor can cause this too, not only the user:\n" + Detailed(unsaved);
@@ -59,7 +59,7 @@ namespace CSUnityMCP
         /// What the user has not saved, in words; empty when there is nothing.
         internal static string UnsavedByUser()
         {
-            var unsaved = UsersWork();
+            var unsaved = InTheWay();
             return unsaved.Count == 0 ? "" : Listed(unsaved) + Kinds(unsaved);
         }
 
@@ -74,7 +74,29 @@ namespace CSUnityMCP
             return unsaved;
         }
 
-        static string Listed(List<string> names) =>
+        /// Without a window no user can have changed an asset. Then it was a script of the
+        /// project; plugins often do that whenever the game starts.
+        static List<string> InTheWay() => Headless.On ? new List<string>(TestBridge.Unsaved()) : UsersWork();
+
+        /// What someone could still want to save: scenes, prefabs, and assets that code from
+        /// csunitymcp changed. Leftovers.Keep takes care of anything else.
+        internal static List<string> WorthWaiting()
+        {
+            var unsaved = new List<string>(TestBridge.Unsaved());
+            var left = SessionState.GetString(LeftKey, "");
+            if (left != "")
+                unsaved.AddRange(DirtyAssets().FindAll(a => Array.IndexOf(left.Split('\n'), a) >= 0));
+            return unsaved;
+        }
+
+        /// The path in a name that DirtyAssets returned.
+        internal static string AssetOf(string name, out bool settings)
+        {
+            settings = name.StartsWith(Settings);
+            return settings ? name.Substring(Settings.Length) : name;
+        }
+
+        internal static string Listed(List<string> names) =>
             string.Join(", ", names.GetRange(0, Math.Min(8, names.Count))) + (names.Count > 8 ? $" and {names.Count - 8} more" : "");
 
         /// Every name on its own line, with the objects in it that are marked as changed.
@@ -134,7 +156,7 @@ namespace CSUnityMCP
             {
                 var kind = name.StartsWith(Settings) ? "import settings" : Path.GetExtension(name).ToLowerInvariant();
                 if (kind == "")
-                    kind = name.StartsWith("Assets/") ? "without extension" : "untitled scene";
+                    kind = name.StartsWith("Assets/") || name.StartsWith("Packages/") ? "without extension" : "untitled scene";
                 counts.TryGetValue(kind, out var n);
                 counts[kind] = n + 1;
             }
@@ -146,7 +168,7 @@ namespace CSUnityMCP
 
         /// Assets and import settings with changes that Unity can still save.
         /// Without those that are marked as changed but equal their file.
-        static List<string> DirtyAssets()
+        internal static List<string> DirtyAssets()
         {
             var names = new SortedSet<string>(StringComparer.Ordinal);
             foreach (var (name, _) in Marked())
@@ -157,17 +179,34 @@ namespace CSUnityMCP
 
         static IEnumerable<(string name, UnityEngine.Object o)> Marked()
         {
+            var packages = new Dictionary<string, bool>();
             foreach (var o in Resources.FindObjectsOfTypeAll<UnityEngine.Object>())
                 if (EditorUtility.IsPersistent(o) && EditorUtility.IsDirty(o))
                 {
                     var path = AssetDatabase.GetAssetPath(o);
-                    if (!path.StartsWith("Assets/"))
+                    if (!path.StartsWith("Assets/") && !Editable(path, packages))
                         continue;
                     if (o is AssetImporter)
                         yield return (Settings + path, o);
                     else if (Savable(o, path))
                         yield return (path, o);
                 }
+        }
+
+        /// Whether a file belongs to a package that is kept as plain files and can be changed.
+        static bool Editable(string path, Dictionary<string, bool> known)
+        {
+            if (!path.StartsWith("Packages/"))
+                return false;
+            var end = path.IndexOf('/', "Packages/".Length);
+            var package = end < 0 ? path : path.Substring(0, end);
+            if (!known.TryGetValue(package, out var editable))
+            {
+                var source = UnityEditor.PackageManager.PackageInfo.FindForAssetPath(package)?.source;
+                editable = source == UnityEditor.PackageManager.PackageSource.Embedded || source == UnityEditor.PackageManager.PackageSource.Local;
+                known[package] = editable;
+            }
+            return editable;
         }
 
         /// Unity marks shaders as changed just from using them. It never writes
@@ -582,7 +621,9 @@ namespace CSUnityMCP
                 // tell whose changes these are.
                 var now = new List<string>(TestBridge.Unsaved());
                 now.AddRange(DirtyAssets());
-                var saved = users.FindAll(u => !now.Contains(u));
+                var saved = Headless.On ? new List<string>() : users.FindAll(u => !now.Contains(u));
+                if (Headless.On)
+                    SessionState.SetString(LeftKey, string.Join("\n", DirtyAssets().FindAll(a => !users.Contains(a))));
                 if (saved.Count > 0)
                     outcome.notes.Add("TELL THE USER: their unsaved work in " + Listed(saved) + " is not unsaved any more. If they did not save it themselves, the code saved, closed or reloaded it.");
                 now.RemoveAll(n => users.Contains(n) || Array.IndexOf(openWork, n) >= 0);
@@ -614,7 +655,7 @@ namespace CSUnityMCP
                 outcome.notes.Add("Unsaved in Unity now: " + string.Join(", ", unsaved) + ".");
             var dirty = DirtyAssets();
             var gone = users.FindAll(u => !dirty.Contains(u) && Array.IndexOf(unsaved, u) < 0);
-            if (gone.Count > 0)
+            if (gone.Count > 0 && !Headless.On)
                 outcome.notes.Add("TELL THE USER: their unsaved work in " + Listed(gone) + " is not unsaved any more. The code saved it, or closed or reloaded it.");
             var assets = dirty.FindAll(a => !users.Contains(a));
             SessionState.SetString(LeftKey, string.Join("\n", assets));

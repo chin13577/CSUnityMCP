@@ -145,6 +145,9 @@ struct TestArgs {
     classes: Option<Vec<String>>,
     /// Test assembly names. Default: all.
     assemblies: Option<Vec<String>>,
+    /// If Unity has to be opened for this: true gives it the graphics card, for tests that draw or read a picture back.
+    /// Default false, which takes much less memory. One that the user opened always has it.
+    graphics: Option<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -261,6 +264,9 @@ struct PlayArgs {
     /// false: only when the user clearly said that their game may be stopped. true: they are asked first.
     /// start then ends their game and starts a new one.
     ask_user: Option<bool>,
+    /// For start: true when you will use game_screenshot or game_video. Default false, which takes much less memory;
+    /// ui_action, game_wait, game_record and console_log work without it. A Unity that the user opened always has graphics.
+    graphics: Option<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -430,6 +436,9 @@ struct CodeArgs {
     /// The code is stopped after this long. Default 30, at most 600. What it awaits can only be stopped if it is given
     /// Stop, a CancellationToken that is there for this: await UniTask.Delay(1000, cancellationToken: Stop).
     seconds: Option<u64>,
+    /// If Unity has to be opened for this: true gives it the graphics card, for code that draws or reads a picture back.
+    /// Default false, which takes much less memory. One that the user opened always has it.
+    graphics: Option<bool>,
 }
 
 /// What a call brings along for asking the user.
@@ -665,6 +674,7 @@ impl Server {
             tests: a.tests.unwrap_or_default(),
             classes: a.classes.unwrap_or_default(),
             assemblies: a.assemblies.unwrap_or_default(),
+            graphics: a.graphics.unwrap_or(false),
         };
         let root = self.root.clone();
         let job = self.jobs.start("tests", move |j| jobs::tests(j, &root, editor, plan))?;
@@ -754,7 +764,7 @@ impl Server {
         self.unity(move |root| game::console(root, wanted)).await
     }
 
-    #[tool(description = "Start or stop the game in Unity's Play Mode. Opens Unity minimised if the project is closed. The game talks to the servers and accounts it is set up for, so start it only when the user asked for that or left the work to you; otherwise tell the user and ask first. A game the user started is stopped only when they agree, see ask_user; offer that instead of sending them to Unity.")]
+    #[tool(description = "Start or stop the game in Unity's Play Mode. Opens Unity without a window if the project is closed; to take pictures then, start with graphics=true. The game talks to the servers and accounts it is set up for, so start it only when the user asked for that or left the work to you; otherwise tell the user and ask first. A game the user started is stopped only when they agree, see ask_user; offer that instead of sending them to Unity.")]
     async fn play_mode(&self, context: RequestContext<RoleServer>, RequestState(state): RequestState, InputResponses(replies): InputResponses, Parameters(a): Parameters<PlayArgs>) -> Asked {
         self.free()?;
         let game = self.game.clone();
@@ -781,15 +791,15 @@ impl Server {
                     ),
                     None => None,
                 };
-                let (root, editor) = (self.root.clone(), self.editor().await?);
+                let (root, editor, graphics) = (self.root.clone(), self.editor().await?, a.graphics.unwrap_or(false));
                 let job = self.jobs.start("starting the game", move |j| {
                     if !theirs {
-                        return game.start(j, &root, editor, scene);
+                        return game.start(j, &root, editor, scene, graphics);
                     }
                     j.note("stopping the user's game");
                     game.stop(&root, true, true)?;
                     let first = |s: String| format!("The game the user had started was stopped.\n{s}");
-                    game.start(j, &root, editor, scene).map(first).map_err(first)
+                    game.start(j, &root, editor, scene, graphics).map(first).map_err(first)
                 })?;
                 Self::wait(job, 45).await
             }
@@ -947,7 +957,7 @@ impl Server {
         Ok(said(Self::wait(job, 45).await?))
     }
 
-    #[tool(description = "Run C# inside the Unity editor, for what no other tool here does: look something up, create or change objects and assets, or inspect and drive the running game started with play_mode. Prefer the other tools where they fit. Opens Unity minimised if the project is closed. While the user has unsaved work or plays a game they started, it needs beside_user. The code can do anything on this computer, and change_undo puts back only files in Assets: keep to the project, never delete files, use the network or show dialogs unless the user asked for that. Scene changes are kept only if the code saves them (EditorSceneManager.SaveOpenScenes), assets with AssetDatabase.SaveAssets. Tells which project files changed.")]
+    #[tool(description = "Run C# inside the Unity editor, for what no other tool here does: look something up, create or change objects and assets, or inspect and drive the running game started with play_mode. Prefer the other tools where they fit. Opens Unity without a window if the project is closed. While the user has unsaved work or plays a game they started, it needs beside_user. The code can do anything on this computer, and change_undo puts back only files in Assets: keep to the project, never delete files, use the network or show dialogs unless the user asked for that. Scene changes are kept only if the code saves them (EditorSceneManager.SaveOpenScenes), assets with AssetDatabase.SaveAssets. Tells which project files changed.")]
     async fn run_csharp(&self, context: RequestContext<RoleServer>, RequestState(state): RequestState, InputResponses(replies): InputResponses, Parameters(a): Parameters<CodeArgs>) -> Asked {
         self.free()?;
         // Read again when the call is repeated with the user's answer, which is for
@@ -972,9 +982,9 @@ impl Server {
                 return Ok(ask.into());
             }
         }
-        let (game, root, editor) = (self.game.clone(), self.root.clone(), self.editor().await?);
+        let (root, editor, graphics) = (self.root.clone(), self.editor().await?, a.graphics.unwrap_or(false));
         let seconds = a.seconds.unwrap_or(30).clamp(1, 600);
-        let job = self.jobs.start(CODE, move |j| code::run(j, &game, &root, editor, &code, seconds, beside))?;
+        let job = self.jobs.start(CODE, move |j| code::run(j, &root, editor, &code, seconds, beside, graphics))?;
         Ok(said(Self::wait(job, 45).await?))
     }
 

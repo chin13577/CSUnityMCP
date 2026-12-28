@@ -23,7 +23,7 @@ namespace CSUnityMCP
         // Scripts were loaded again before it had been put back.
         static GameClock()
         {
-            if (!Application.isBatchMode)
+            if (!Headless.Unused)
                 Release();
         }
 
