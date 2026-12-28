@@ -81,7 +81,7 @@ namespace CSUnityMCP
             var limit = int.TryParse(Argument("-csunitymcpIdle"), out var seconds) ? seconds : 120;
             if (Idle < limit)
                 SessionState.SetBool(ClosingKey, false);
-            else if (CodeRunner.AllUnsaved().Count > 0)
+            else if (CodeRunner.WorthWaiting().Count > 0)
             {
                 SessionState.SetBool(ClosingKey, false);
                 // Looking through everything that is loaded takes a while in a large project.
@@ -89,7 +89,12 @@ namespace CSUnityMCP
             }
             // The heartbeat has said so since the last tick, and nothing has come in.
             else if (Closing)
-                EditorApplication.Exit(0);
+            {
+                if (Leftovers.Keep())
+                    EditorApplication.Exit(0);
+                else
+                    nextTick += 60;
+            }
             else
                 SayClosing();
         }

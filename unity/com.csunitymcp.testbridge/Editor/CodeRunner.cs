@@ -50,7 +50,7 @@ namespace CSUnityMCP
                 return mayUseGame || beside ? null : "The game is running and was left alone." + nothing + GameControl.HowToStop + hint;
             if (beside)
                 return null;
-            var unsaved = UsersWork();
+            var unsaved = InTheWay();
             return unsaved.Count == 0 ? null
                 : "Unity has unsaved work in " + unsaved.Count + (unsaved.Count == 1 ? " file" : " files") + Kinds(unsaved) + "." + nothing
                     + " Nothing was saved or discarded." + hint + "\nMarked as changed; scripts that run in the editor can cause this too, not only the user:\n" + Detailed(unsaved);
@@ -59,7 +59,7 @@ namespace CSUnityMCP
         /// What the user has not saved, in words; empty when there is nothing.
         internal static string UnsavedByUser()
         {
-            var unsaved = UsersWork();
+            var unsaved = InTheWay();
             return unsaved.Count == 0 ? "" : Listed(unsaved) + Kinds(unsaved);
         }
 
@@ -74,11 +74,18 @@ namespace CSUnityMCP
             return unsaved;
         }
 
-        /// Everything that would be lost if Unity closed, whoever changed it.
-        internal static List<string> AllUnsaved()
+        /// Without a window no user can have changed an asset. Then it was a script of the
+        /// project; plugins often do that whenever the game starts.
+        static List<string> InTheWay() => Headless.On ? new List<string>(TestBridge.Unsaved()) : UsersWork();
+
+        /// What someone could still want to save: scenes, prefabs, and assets that code from
+        /// csunitymcp changed. Leftovers.Keep takes care of anything else.
+        internal static List<string> WorthWaiting()
         {
             var unsaved = new List<string>(TestBridge.Unsaved());
-            unsaved.AddRange(DirtyAssets());
+            var left = SessionState.GetString(LeftKey, "");
+            if (left != "")
+                unsaved.AddRange(DirtyAssets().FindAll(a => Array.IndexOf(left.Split('\n'), a) >= 0));
             return unsaved;
         }
 
@@ -614,7 +621,9 @@ namespace CSUnityMCP
                 // tell whose changes these are.
                 var now = new List<string>(TestBridge.Unsaved());
                 now.AddRange(DirtyAssets());
-                var saved = users.FindAll(u => !now.Contains(u));
+                var saved = Headless.On ? new List<string>() : users.FindAll(u => !now.Contains(u));
+                if (Headless.On)
+                    SessionState.SetString(LeftKey, string.Join("\n", DirtyAssets().FindAll(a => !users.Contains(a))));
                 if (saved.Count > 0)
                     outcome.notes.Add("TELL THE USER: their unsaved work in " + Listed(saved) + " is not unsaved any more. If they did not save it themselves, the code saved, closed or reloaded it.");
                 now.RemoveAll(n => users.Contains(n) || Array.IndexOf(openWork, n) >= 0);
@@ -646,7 +655,7 @@ namespace CSUnityMCP
                 outcome.notes.Add("Unsaved in Unity now: " + string.Join(", ", unsaved) + ".");
             var dirty = DirtyAssets();
             var gone = users.FindAll(u => !dirty.Contains(u) && Array.IndexOf(unsaved, u) < 0);
-            if (gone.Count > 0)
+            if (gone.Count > 0 && !Headless.On)
                 outcome.notes.Add("TELL THE USER: their unsaved work in " + Listed(gone) + " is not unsaved any more. The code saved it, or closed or reloaded it.");
             var assets = dirty.FindAll(a => !users.Contains(a));
             SessionState.SetString(LeftKey, string.Join("\n", assets));

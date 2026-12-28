@@ -560,11 +560,14 @@ namespace CSUnityMCP
             }
             if (Playing && Ours)
                 EditorApplication.ExitPlaymode();
-            else if (!Playing && !Busy && !TestBridge.Testing && (CodeRunner.AllUnsaved().Count == 0 || Headless.GivenUp()))
+            else if (!Playing && !Busy && !TestBridge.Testing && (CodeRunner.WorthWaiting().Count == 0 ? Leftovers.Keep() : Headless.GivenUp()))
             {
                 Headless.SayClosing();
                 EditorApplication.Exit(0);
             }
+            else if (!Playing && !Busy && !TestBridge.Testing)
+                // Each look goes through everything that is loaded.
+                nextLook += 8;
         }
 
         /// Whether a csunitymcp that uses this editor is still there.
@@ -627,7 +630,7 @@ namespace CSUnityMCP
 
         static void Quit()
         {
-            var unsaved = CodeRunner.AllUnsaved();
+            var unsaved = CodeRunner.WorthWaiting();
             if (Launcher() == 0 || Adopted)
                 Reply("refused", "The user is using this Unity window, so it was left open.");
             else if (Playing)
@@ -637,6 +640,8 @@ namespace CSUnityMCP
                 Reply("refused", "Unity is running tests or another request for csunitymcp, so it was left open. Try again when that is done.");
             else if (unsaved.Count > 0)
                 Reply("refused", "Unity has unsaved work in " + CodeRunner.Listed(unsaved) + ", so it was left open.");
+            else if (!Leftovers.Keep())
+                Reply("refused", "Unity has unsaved work that could not be copied, so it was left open. console_log tells more.");
             else
             {
                 Headless.SayClosing();

@@ -473,7 +473,7 @@ pub fn opened(job: &Job, root: &Path, editor: &Path, needs: &str, graphics: bool
     // Left by a windowless Unity that had to close with unsaved work.
     let notice = Bridge::new(root).dir.join("unsaved.txt");
     if let Ok(copies) = std::fs::read_to_string(&notice) {
-        let _ = writeln!(out, "TELL THE USER: an earlier windowless Unity left something that is not in the project. {}", copies.trim_end());
+        let _ = writeln!(out, "TELL THE USER: an earlier Unity that csunitymcp had opened left something that is not in the project. {}", copies.trim_end());
         let _ = std::fs::remove_file(&notice);
     }
     Ok(true)
