@@ -30,7 +30,7 @@ namespace CSUnityMCP
         static Pictures()
         {
             // Scripts were loaded again before the size had been put back.
-            if (!Application.isBatchMode)
+            if (!Headless.Unused)
                 EditorApplication.delayCall += PutSizeBack;
         }
 
@@ -101,7 +101,7 @@ namespace CSUnityMCP
             for (var i = (int)kind.GetMethod("GetTotalCount").Invoke(group, null) - 1; i >= (int)kind.GetMethod("GetBuiltinCount").Invoke(group, null); i--)
             {
                 var size = kind.GetMethod("GetGameViewSize").Invoke(group, new object[] { i });
-                if ((string)size.GetType().GetProperty("baseText").GetValue(size) != OurSize)
+                if ((string)size.GetType().GetProperty("baseText").GetValue(size) is var named && named != OurSize && !(Headless.On && named.StartsWith(OurSize)))
                     continue;
                 kind.GetMethod("RemoveCustomSize").Invoke(group, new object[] { i });
                 found = true;
@@ -183,6 +183,7 @@ namespace CSUnityMCP
             foreach (EditorWindow view in views)
                 view.Repaint();
             PutViewBack();
+            Headless.ShowGame();
         }
 
         static void PutViewBack()

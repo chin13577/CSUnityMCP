@@ -2,7 +2,7 @@
 //! and has the add-on run it in the editor.
 
 use crate::edit::History;
-use crate::game::{self, Answer, Game};
+use crate::game::{self, Answer};
 use crate::jobs::{changes, files, Job};
 use crate::undo::Kept;
 use crate::unity::Bridge;
@@ -177,10 +177,10 @@ pub fn outcome(a: &Answer, when: &str) -> String {
     }
 }
 
-pub fn run(job: &Job, game: &Game, root: &Path, editor: Option<PathBuf>, code: &str, seconds: u64, beside: bool) -> Result<String, String> {
+pub fn run(job: &Job, root: &Path, editor: Option<PathBuf>, code: &str, seconds: u64, beside: bool, graphics: bool) -> Result<String, String> {
     let editor = editor.ok_or(NO_EDITOR)?;
     let mut out = String::new();
-    if !game.opened(job, root, &editor, "Editor/CodeRunner.cs", &mut out)? {
+    if !game::opened(job, root, &editor, "Editor/CodeRunner.cs", graphics, &mut out)? {
         return Ok("Cancelled. The Unity that was being opened was closed again.".into());
     }
     let Some(ready) = prepare(job, root, &editor, code, beside).map_err(|e| format!("{out}{e}"))? else {

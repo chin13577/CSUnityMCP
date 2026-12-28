@@ -71,7 +71,7 @@ namespace CSUnityMCP
 
         static GameControl()
         {
-            if (Application.isBatchMode)
+            if (Headless.Unused)
                 return;
             EditorApplication.update += Tick;
             EditorApplication.playModeStateChanged += Changed;
@@ -107,7 +107,12 @@ namespace CSUnityMCP
             if (!Ours && !Shared)
                 return;
             if (change == PlayModeStateChange.EnteredPlayMode)
+            {
                 KeepRunning();
+                // Without a screen nothing else holds it back, and it would take all of a processor.
+                if (Headless.On && Application.targetFrameRate < 0)
+                    Application.targetFrameRate = 60;
+            }
             else if (change == PlayModeStateChange.ExitingPlayMode)
             {
                 Application.runInBackground = SessionState.GetBool(BackgroundKey, true);
@@ -137,6 +142,12 @@ namespace CSUnityMCP
         }
 
         static void Tick()
+        {
+            if (!Headless.InFrame(Act))
+                Act();
+        }
+
+        static void Act()
         {
             if (EditorApplication.timeSinceStartup < nextTick)
                 return;
@@ -179,6 +190,9 @@ namespace CSUnityMCP
                 return;
             }
             SessionState.SetBool(ServedKey, true);
+            var idle = Headless.Idle;
+            if (ask.op != "quit")
+                Headless.Used();
             // Everyone who asks keeps this editor open; the id starts with their process id.
             var owners = SessionState.GetString(OwnersKey, "");
             var owner = ask.id.Split('-')[0];
@@ -203,6 +217,7 @@ namespace CSUnityMCP
                     Reply("done", "");
                     break;
                 case "shot":
+                    Headless.ShowGame();
                     DeleteShot();
                     ScreenCapture.CaptureScreenshot(ShotFile);
                     Step = "shot";
@@ -260,7 +275,13 @@ namespace CSUnityMCP
                         });
                     }
                     break;
-                case "quit": Quit(); break;
+                case "quit":
+                    // For the sake of another project it closes only if nobody is about to go on here.
+                    if (idle < ask.seconds)
+                        Reply("refused", "It was used a moment ago.");
+                    else
+                        Quit();
+                    break;
                 case "ui":
                     // Only looks, so any game will do.
                     if (!Running())
@@ -493,6 +514,7 @@ namespace CSUnityMCP
             }
             SessionState.SetBool(OursKey, true);
             Step = "enter";
+            Headless.ShowGame();
             EditorApplication.EnterPlaymode();
         }
 
@@ -516,9 +538,7 @@ namespace CSUnityMCP
 
         static int Launcher()
         {
-            var args = Environment.GetCommandLineArgs();
-            var i = Array.IndexOf(args, "-csunitymcpServer");
-            return i >= 0 && i + 1 < args.Length && int.TryParse(args[i + 1], out var pid) ? pid : 0;
+            return int.TryParse(Headless.Argument("-csunitymcpServer"), out var pid) ? pid : 0;
         }
 
         /// The user has come to this window, so it is theirs from now on.
@@ -538,15 +558,29 @@ namespace CSUnityMCP
                 SessionState.SetBool(AdoptedKey, true);
                 return;
             }
-            if (Alive(Launcher()))
+            if (Owned())
+            {
+                Headless.NotGivenUp();
                 return;
-            foreach (var owner in SessionState.GetString(OwnersKey, "").Split(','))
-                if (int.TryParse(owner, out var pid) && Alive(pid))
-                    return;
+            }
             if (Playing && Ours)
                 EditorApplication.ExitPlaymode();
-            else if (!Playing && !Busy && TestBridge.Unsaved().Length == 0)
+            else if (!Playing && !Busy && !TestBridge.Testing && (TestBridge.Unsaved().Length == 0 || Headless.GivenUp()))
+            {
+                Headless.SayClosing();
                 EditorApplication.Exit(0);
+            }
+        }
+
+        /// Whether a csunitymcp that uses this editor is still there.
+        static bool Owned()
+        {
+            if (Alive(Launcher()))
+                return true;
+            foreach (var owner in SessionState.GetString(OwnersKey, "").Split(','))
+                if (int.TryParse(owner, out var pid) && Alive(pid))
+                    return true;
+            return false;
         }
 
         delegate bool WindowCallback(IntPtr window, IntPtr extra);
@@ -607,6 +641,7 @@ namespace CSUnityMCP
                 Reply("refused", "Unity has unsaved work in " + string.Join(", ", unsaved) + ", so it was left open.");
             else
             {
+                Headless.SayClosing();
                 Reply("done", "");
                 EditorApplication.Exit(0);
             }

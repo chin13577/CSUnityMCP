@@ -1,5 +1,6 @@
 //! Long-running work: compiling with dotnet and running tests in Unity.
 
+use crate::game;
 use crate::edit::Item;
 use crate::index::snapshot;
 use crate::undo;
@@ -358,6 +359,14 @@ pub struct TestPlan {
     /// Class names, with or without their namespace.
     pub classes: Vec<String>,
     pub assemblies: Vec<String>,
+    /// They need a graphics card.
+    pub graphics: bool,
+}
+
+/// Compile errors in a log of Unity, at most 30.
+pub fn errors_in(log: &Path, root: &Path) -> Vec<String> {
+    let text = String::from_utf8_lossy(&std::fs::read(log).unwrap_or_default()).into_owned();
+    messages(&text, root).0.into_iter().take(30).collect()
 }
 
 /// Regular expressions that fit the full names of just these tests and classes.
@@ -487,22 +496,40 @@ fn run_tests(job: &Job, root: &Path, editor: Option<PathBuf>, plan: TestPlan) ->
         (Some(all), Some(l)) => all.extend(l.iter().map(|l| l.name.clone())),
         _ => ran = None,
     };
+    if game::can_hide(root) && editor.is_some() && game::missing(root, plan.graphics)?
+        && !game::opened(job, root, editor.as_deref().unwrap(), "Editor/Headless.cs", plan.graphics, &mut out)?
+    {
+        return Ok("Cancelled. The Unity that was being opened was closed again.".into());
+    }
     match unity::state(root)? {
         State::Batch(pid) => {
             return Err(format!("Another windowless Unity (process {pid}) is already using this project. Try again when it is done."));
         }
         State::Open(pid) => {
-            out.push_str("Ran in: the Unity editor that is already open\n");
+            let beat = Bridge::new(root).heartbeat(pid).map(|(h, _)| h);
+            let bare = beat.as_ref().is_some_and(|h| h.windowless && !h.graphics);
+            out.push_str(match beat {
+                Some(h) if h.windowless && h.graphics => "Ran in: a Unity without a window\n",
+                Some(h) if h.windowless => "Ran in: a Unity without a window and without graphics\n",
+                _ => "Ran in: the Unity editor that is already open\n",
+            });
+            let mut failed = false;
             for play in &plan.modes {
                 let done = in_editor(job, root, pid, *play, &plan, &mut out)?;
                 note(done.as_ref());
                 match done {
-                    Some(lines) => summary(mode_name(*play), &lines, &mut out),
+                    Some(lines) => {
+                        failed |= lines.iter().any(|l| l.result == "Failed");
+                        summary(mode_name(*play), &lines, &mut out);
+                    }
                     None => {
                         out.push_str("Cancelled. The editor was left open.\n");
                         break;
                     }
                 }
+            }
+            if bare && failed {
+                out.push_str("If a failed test draws something or reads a picture back, run it again with graphics=true.\n");
             }
         }
         State::Closed => {
@@ -763,7 +790,7 @@ mod tests {
     fn classes_are_picked_by_their_name_alone() {
         let plan = |tests: &[&str], classes: &[&str]| {
             let own = |l: &[&str]| l.iter().map(|s| s.to_string()).collect();
-            patterns(&TestPlan { modes: vec![], tests: own(tests), classes: own(classes), assemblies: vec![] })
+            patterns(&TestPlan { modes: vec![], tests: own(tests), classes: own(classes), assemblies: vec![], graphics: false })
         };
         let fits = |p: &[String], name: &str| p.iter().any(|p| regex::Regex::new(p).unwrap().is_match(name));
         let p = plan(&[], &["CartTests"]);
@@ -772,7 +799,7 @@ mod tests {
         assert!(fits(&plan(&[], &["Outer.Inner"]), "Shop.Outer+Inner") && !fits(&plan(&[], &["Shop.CartTests"]), "Bank.CartTests"));
         let ran = ["Shop.CartTests(\"a\").Adds".to_string(), "Shop.Outer+Inner.Deep".into()];
         let own = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let wanted = TestPlan { modes: vec![], tests: own(&["A.B"]), classes: own(&["CartTests", "Outer.Inner", "Outer", "Adds"]), assemblies: vec![] };
+        let wanted = TestPlan { modes: vec![], tests: own(&["A.B"]), classes: own(&["CartTests", "Outer.Inner", "Outer", "Adds"]), assemblies: vec![], graphics: false };
         assert_eq!(unmatched(&wanted, &ran), ["A.B", "Outer", "Adds"]);
         let p = plan(&["A.T(\"x;y\")"], &["B"]);
         assert!(fits(&p, "A.T(\"x;y\")") && fits(&p, "N.B") && !fits(&p, "A.T(\"x;y\")2") && p.iter().all(|p| !p.contains(';')));
@@ -785,7 +812,7 @@ mod tests {
         std::fs::create_dir_all(backup.parent().unwrap()).unwrap();
         std::fs::write(&backup, "scene").unwrap();
         let root = d.clone();
-        let plan = TestPlan { modes: vec![true], tests: vec![], classes: vec![], assemblies: vec![] };
+        let plan = TestPlan { modes: vec![true], tests: vec![], classes: vec![], assemblies: vec![], graphics: false };
         let job = Jobs::default().start("t", move |j| tests(j, &root, Some("does-not-exist.exe".into()), plan)).unwrap();
         assert!(job.report(Duration::from_secs(20)).contains("scene backups"));
         assert!(backup.exists());
