@@ -91,13 +91,6 @@ fn look(root: &Path) -> Result<State, String> {
     Ok(batch.map_or(State::Closed, State::Batch))
 }
 
-/// Other projects that a csunitymcp has open without a window.
-pub fn windowless_elsewhere(root: &Path) -> Vec<PathBuf> {
-    let mine = normal(&root.to_string_lossy());
-    let all = editors().unwrap_or_default().into_iter().filter(|e| e.windowless && e.ours);
-    all.filter_map(|e| e.project).filter(|p| normal(p) != mine).map(PathBuf::from).collect()
-}
-
 fn alive(pid: u32) -> bool {
     let Ok(mut sys) = System::new() else { return true };
     let pid = sysinfo::Pid::from_u32(pid);

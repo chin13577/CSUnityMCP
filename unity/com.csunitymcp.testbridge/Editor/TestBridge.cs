@@ -95,7 +95,11 @@ namespace CSUnityMCP
             // Tells csunitymcp whose scene backups are left if this Unity crashes.
             var mark = Path.Combine(Folder, "windowless");
             if (Headless.On)
+            {
                 File.WriteAllText(mark, "");
+                // After a clean end there is nothing left to clear, and the next backups may be the user's.
+                EditorApplication.quitting += () => File.Delete(mark);
+            }
             else
                 File.Delete(mark);
             ScriptableObject.CreateInstance<TestRunnerApi>().RegisterCallbacks(new Listener());

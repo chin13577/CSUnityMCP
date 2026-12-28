@@ -443,6 +443,12 @@ pub fn opened(job: &Job, root: &Path, editor: &Path, needs: &str, graphics: bool
     } else {
         writeln!(out, "Unity was closed, so csunitymcp opened it minimised ({took:.0} s). It closes when this session ends, or with play_mode close_unity.")
     };
+    // Left by a windowless Unity that had to close with unsaved work.
+    let notice = Bridge::new(root).dir.join("unsaved.txt");
+    if let Ok(copies) = std::fs::read_to_string(&notice) {
+        let _ = writeln!(out, "TELL THE USER: the last windowless Unity closed with unsaved work after its session had ended. It is not in the project. {}", copies.trim_end());
+        let _ = std::fs::remove_file(&notice);
+    }
     Ok(true)
 }
 
@@ -467,13 +473,6 @@ fn open(job: &Job, root: &Path, editor: &Path, needs: &str, hidden: bool, graphi
     let mut cmd = Command::new(editor);
     cmd.arg("-projectPath").arg(root).arg("-logFile").arg(&log).arg(unity::SERVER).arg(std::process::id().to_string());
     if hidden {
-        for other in unity::windowless_elsewhere(root) {
-            // Refused if it is in use; then there are two for a while.
-            job.note(format!("closing the unused windowless Unity of {}", other.display()));
-            if ask(&other, json!({"op": "quit", "seconds": 20}), Duration::from_secs(5), None).is_ok() {
-                let _ = ended(&other);
-            }
-        }
         // Unity starts several helpers for importing, and each takes as much memory as a
         // small editor. One is the fewest it accepts; this leaves the user's settings alone.
         cmd.arg("-batchmode").args(["-desiredWorkerCount", "1"]);
@@ -482,6 +481,9 @@ fn open(job: &Job, root: &Path, editor: &Path, needs: &str, hidden: bool, graphi
         }
         if let Some(idle) = std::env::var("CSUNITYMCP_IDLE_SECONDS").ok().filter(|s| s.parse::<u32>().is_ok()) {
             cmd.arg("-csunitymcpIdle").arg(idle);
+        }
+        if let Some(patience) = std::env::var("CSUNITYMCP_UNSAVED_SECONDS").ok().filter(|s| s.parse::<u32>().is_ok()) {
+            cmd.arg("-csunitymcpPatience").arg(patience);
         }
     }
     let mut child = cmd

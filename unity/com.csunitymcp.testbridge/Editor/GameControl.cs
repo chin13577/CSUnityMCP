@@ -190,7 +190,6 @@ namespace CSUnityMCP
                 return;
             }
             SessionState.SetBool(ServedKey, true);
-            var idle = Headless.Idle;
             if (ask.op != "quit")
                 Headless.Used();
             // Everyone who asks keeps this editor open; the id starts with their process id.
@@ -276,11 +275,7 @@ namespace CSUnityMCP
                     }
                     break;
                 case "quit":
-                    // For the sake of another project it closes only if nobody is about to go on here.
-                    if (idle < ask.seconds)
-                        Reply("refused", "It was used a moment ago.");
-                    else
-                        Quit();
+                    Quit();
                     break;
                 case "ui":
                     // Only looks, so any game will do.
@@ -565,7 +560,7 @@ namespace CSUnityMCP
             }
             if (Playing && Ours)
                 EditorApplication.ExitPlaymode();
-            else if (!Playing && !Busy && !TestBridge.Testing && (TestBridge.Unsaved().Length == 0 || Headless.GivenUp()))
+            else if (!Playing && !Busy && !TestBridge.Testing && (CodeRunner.AllUnsaved().Count == 0 || Headless.GivenUp()))
             {
                 Headless.SayClosing();
                 EditorApplication.Exit(0);
@@ -632,13 +627,16 @@ namespace CSUnityMCP
 
         static void Quit()
         {
-            var unsaved = TestBridge.Unsaved();
+            var unsaved = CodeRunner.AllUnsaved();
             if (Launcher() == 0 || Adopted)
                 Reply("refused", "The user is using this Unity window, so it was left open.");
             else if (Playing)
                 Reply("refused", "Stop the game first.");
-            else if (unsaved.Length > 0)
-                Reply("refused", "Unity has unsaved work in " + string.Join(", ", unsaved) + ", so it was left open.");
+            // Another session can be using it too.
+            else if (TestBridge.Testing || TestBridge.Waiting())
+                Reply("refused", "Unity is running tests or another request for csunitymcp, so it was left open. Try again when that is done.");
+            else if (unsaved.Count > 0)
+                Reply("refused", "Unity has unsaved work in " + CodeRunner.Listed(unsaved) + ", so it was left open.");
             else
             {
                 Headless.SayClosing();

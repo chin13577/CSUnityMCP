@@ -24,6 +24,9 @@ namespace CSUnityMCP
         /// Neither the user nor csunitymcp works here: other windowless runs, and Unity's own import helpers.
         internal static readonly bool Unused;
 
+        /// Seconds that unsaved work waits for another session.
+        static float Patience => float.TryParse(Argument("-csunitymcpPatience"), out var seconds) ? seconds : 600;
+
         static double nextTick;
         static double lastFrame = -9;
         static Action act;
@@ -76,8 +79,14 @@ namespace CSUnityMCP
             if (SessionState.GetFloat(UsedKey, 0) == 0)
                 Used();
             var limit = int.TryParse(Argument("-csunitymcpIdle"), out var seconds) ? seconds : 120;
-            if (Idle < limit || TestBridge.Unsaved().Length > 0)
+            if (Idle < limit)
                 SessionState.SetBool(ClosingKey, false);
+            else if (CodeRunner.AllUnsaved().Count > 0)
+            {
+                SessionState.SetBool(ClosingKey, false);
+                // Looking through everything that is loaded takes a while in a large project.
+                nextTick += 10;
+            }
             // The heartbeat has said so since the last tick, and nothing has come in.
             else if (Closing)
                 EditorApplication.Exit(0);
@@ -92,18 +101,21 @@ namespace CSUnityMCP
             TestBridge.Beat();
         }
 
-        /// Whether nobody is left who could still want what is unsaved here. There is
-        /// no window in which anyone could save it.
+        /// Whether nobody is left who could still save what is unsaved here, and copies of it
+        /// are kept. There is no window in which the user could save it.
         internal static bool GivenUp()
         {
             var now = (float)EditorApplication.timeSinceStartup;
             var since = SessionState.GetFloat(AbandonedKey, -1);
             if (since < 0)
                 SessionState.SetFloat(AbandonedKey, since = now);
-            if (!On || now - since < 600)
+            if (!On || now - since < Patience)
                 return false;
-            Debug.LogWarning("CSUnityMCP closed its windowless Unity. Unsaved and lost: " + string.Join(", ", TestBridge.Unsaved()));
-            return true;
+            if (Leftovers.Keep())
+                return true;
+            // Rather open than lost. It tries again after the same time.
+            SessionState.SetFloat(AbandonedKey, now);
+            return false;
         }
 
         internal static void NotGivenUp() => SessionState.EraseFloat(AbandonedKey);

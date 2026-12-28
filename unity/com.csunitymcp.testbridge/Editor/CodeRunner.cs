@@ -74,7 +74,22 @@ namespace CSUnityMCP
             return unsaved;
         }
 
-        static string Listed(List<string> names) =>
+        /// Everything that would be lost if Unity closed, whoever changed it.
+        internal static List<string> AllUnsaved()
+        {
+            var unsaved = new List<string>(TestBridge.Unsaved());
+            unsaved.AddRange(DirtyAssets());
+            return unsaved;
+        }
+
+        /// The path in a name that DirtyAssets returned.
+        internal static string AssetOf(string name, out bool settings)
+        {
+            settings = name.StartsWith(Settings);
+            return settings ? name.Substring(Settings.Length) : name;
+        }
+
+        internal static string Listed(List<string> names) =>
             string.Join(", ", names.GetRange(0, Math.Min(8, names.Count))) + (names.Count > 8 ? $" and {names.Count - 8} more" : "");
 
         /// Every name on its own line, with the objects in it that are marked as changed.
@@ -146,7 +161,7 @@ namespace CSUnityMCP
 
         /// Assets and import settings with changes that Unity can still save.
         /// Without those that are marked as changed but equal their file.
-        static List<string> DirtyAssets()
+        internal static List<string> DirtyAssets()
         {
             var names = new SortedSet<string>(StringComparer.Ordinal);
             foreach (var (name, _) in Marked())
